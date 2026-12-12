@@ -272,6 +272,15 @@ static void audio_decoder_chunk(AudioDecoder * m, const float * latent, int fram
     }
 }
 
+struct AudioDecoderThreadJoinGuard {
+    std::thread & t;
+    ~AudioDecoderThreadJoinGuard() {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+};
+
 // Decode the samples from `start_sample` on, as consecutive pieces. Chunks overlap by
 // `overlap` frames; a chunk owns its samples up to the middle of the overlap with the next
 // one, and the last chunk is aligned to the end of the input. `first_piece_only` stops after
@@ -322,9 +331,10 @@ static std::vector<float> audio_decoder_decode(AudioDecoder * m,
     }
     pcm.resize((size_t) out_samples * 2);
 
-    std::vector<float> spec_l[2], spec_r[2];
-    std::thread        istft_worker;
-    double             istft_time = 0.0;
+    std::vector<float>          spec_l[2], spec_r[2];
+    double                      istft_time = 0.0;
+    std::thread                 istft_worker;
+    AudioDecoderThreadJoinGuard istft_guard{ istft_worker };
 
     for (size_t j = 0; j < jobs.size(); ++j) {
         const ChunkJob & job = jobs[j];
@@ -338,9 +348,6 @@ static std::vector<float> audio_decoder_decode(AudioDecoder * m,
         ggml_backend_sched_graph_compute(m->sched, m->graph);
         const size_t n_spec = (size_t) ggml_nelements(m->left);
         const int    n_stft = (int) m->left->ne[1];
-        if (istft_worker.joinable()) {
-            // Wait only if the previous chunk's iSTFT is still using `buf` (never happens with 2 buffers on j-1)
-        }
         spec_l[buf].resize(n_spec);
         spec_r[buf].resize(n_spec);
         ggml_backend_tensor_get(m->left, spec_l[buf].data(), 0, ggml_nbytes(m->left));
@@ -358,6 +365,7 @@ static std::vector<float> audio_decoder_decode(AudioDecoder * m,
             std::thread right_thread([&]() {
                 istft_run(m->istft, spec_r[buf].data(), n_stft, samples, piece.data() + 1, 2);
             });
+            AudioDecoderThreadJoinGuard right_guard{ right_thread };
             istft_run(m->istft, spec_l[buf].data(), n_stft, samples, piece.data(), 2);
             right_thread.join();
             std::memcpy(pcm.data() + job.dst_offset_samples * 2,

@@ -137,7 +137,7 @@ Options:
       --audio-device <audio-device>
           PyTorch device, e.g. cuda, mps or cpu
       --lm-device <lm-device>
-          Transformers baseline device; defaults to cuda, mps, then cpu
+          LM worker device (cpp, nanovllm, transformers), e.g. cuda, CUDA0, mps or cpu
       --ar-python <ar-python>
           Python interpreter for the LM worker
       --audio-python <audio-python>
@@ -218,7 +218,7 @@ Options:
       --audio-device <audio-device>
           PyTorch device, e.g. cuda, mps or cpu
       --lm-device <lm-device>
-          Transformers baseline device; defaults to cuda, mps, then cpu
+          LM worker device (cpp, nanovllm, transformers), e.g. cuda, CUDA0, mps or cpu
       --ar-python <ar-python>
           Python interpreter for the LM worker
       --audio-python <audio-python>

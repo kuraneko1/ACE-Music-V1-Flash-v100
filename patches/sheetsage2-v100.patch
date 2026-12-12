@@ -15,18 +15,83 @@ diff --git a/pipeline_sheetsage2.py b/pipeline_sheetsage2.py
 diff --git a/generation_sheetsage2.py b/generation_sheetsage2.py
 --- a/generation_sheetsage2.py
 +++ b/generation_sheetsage2.py
-@@ -116,6 +116,158 @@
+@@ -116,6 +116,230 @@
          return False
  
  
 +
 +# --- VOLTA_CUDA_GRAPH_DECODER ---
++import math as _math
 +import torch.nn.functional as _F
 +
 +class _FastBartCudaGraphDecoder:
-+    """Bit-exact FP16 Static-KV CUDA Graph decoder for 6-layer BartDecoder on CUDA (e.g. Volta sm_70)."""
++    """FP16 Static-KV CUDA Graph decoder for BartDecoder on CUDA (e.g. Volta sm_70).
++
++    Targets ``m-a-p/SheetSage2`` (post-LN ``BartDecoder`` with
++    ``normalize_before=False``, ``decoder.layer_norm is None``,
++    ``embed_positions``, ``layernorm_embedding``, ``gelu``/``gelu_new``
++    activations, and no ``output_projection.bias``). Use ``supports(model)``
++    to verify assumptions and fall back to the standard decoder loop otherwise.
++    """
++
++    @classmethod
++    def supports(cls, model):
++        dec = getattr(model, "decoder", None)
++        out_proj = getattr(model, "output_projection", None)
++        if dec is None or out_proj is None or getattr(out_proj, "weight", None) is None:
++            return False
++        if getattr(out_proj, "bias", None) is not None:
++            return False
++        cfg = getattr(dec, "config", None)
++        layers = getattr(dec, "layers", None)
++        if cfg is None or not layers:
++            return False
++        if getattr(cfg, "normalize_before", False) is not False:
++            return False
++        if getattr(dec, "layer_norm", None) is not None:
++            return False
++        if getattr(dec, "project_in", None) is not None or getattr(dec, "project_out", None) is not None:
++            return False
++        if getattr(cfg, "activation_function", "gelu") not in ("gelu", "gelu_new"):
++            return False
++        d_model = getattr(cfg, "d_model", 0)
++        n_heads = getattr(cfg, "decoder_attention_heads", 0)
++        if not d_model or not n_heads or d_model % n_heads != 0:
++            return False
++        if getattr(dec, "embed_tokens", None) is None or getattr(dec.embed_tokens, "weight", None) is None:
++            return False
++        emb_pos = getattr(dec, "embed_positions", None)
++        if emb_pos is None or getattr(emb_pos, "weight", None) is None or not hasattr(emb_pos, "offset"):
++            return False
++        ln_emb = getattr(dec, "layernorm_embedding", None)
++        if ln_emb is None or getattr(ln_emb, "weight", None) is None or getattr(ln_emb, "bias", None) is None:
++            return False
++        for layer in layers:
++            sa = getattr(layer, "self_attn", None)
++            ea = getattr(layer, "encoder_attn", None)
++            if sa is None or ea is None:
++                return False
++            for proj in (
++                getattr(sa, "q_proj", None), getattr(sa, "k_proj", None),
++                getattr(sa, "v_proj", None), getattr(sa, "out_proj", None),
++                getattr(ea, "q_proj", None), getattr(ea, "k_proj", None),
++                getattr(ea, "v_proj", None), getattr(ea, "out_proj", None),
++                getattr(layer, "fc1", None), getattr(layer, "fc2", None),
++            ):
++                if proj is None or getattr(proj, "weight", None) is None or getattr(proj, "bias", None) is None:
++                    return False
++            for ln in (
++                getattr(layer, "self_attn_layer_norm", None),
++                getattr(layer, "encoder_attn_layer_norm", None),
++                getattr(layer, "final_layer_norm", None),
++            ):
++                if ln is None or getattr(ln, "weight", None) is None or getattr(ln, "bias", None) is None:
++                    return False
++        return True
 +
 +    def __init__(self, model, max_len=5120, dtype=torch.float16):
++        if not self.supports(model):
++            raise ValueError("Model does not satisfy _FastBartCudaGraphDecoder assumptions")
 +        self.dec = model.decoder
 +        self.dtype = dtype
 +        self.device = next(model.parameters()).device
@@ -36,6 +101,8 @@ diff --git a/generation_sheetsage2.py b/generation_sheetsage2.py
 +        self.d_model = self.dec.config.d_model
 +        self.head_dim = self.d_model // self.n_heads
 +        self.scale = self.head_dim ** -0.5
++        self.embed_scale = _math.sqrt(self.d_model) if getattr(self.dec.config, "scale_embedding", False) else 1.0
++        self.gelu_approx = "tanh" if getattr(self.dec.config, "activation_function", "gelu") == "gelu_new" else "none"
 +        self.pos_offset = self.dec.embed_positions.offset
 +
 +        self.emb_w = self.dec.embed_tokens.weight.float()
@@ -70,8 +137,7 @@ diff --git a/generation_sheetsage2.py b/generation_sheetsage2.py
 +
 +        self.self_k_t = [torch.zeros((1, self.n_heads, self.head_dim, self.max_len), dtype=dtype, device=self.device) for _ in range(self.n_layers)]
 +        self.self_v = [torch.zeros((1, self.n_heads, self.max_len, self.head_dim), dtype=dtype, device=self.device) for _ in range(self.n_layers)]
-+        tril = torch.tril(torch.ones((self.max_len, self.max_len), dtype=torch.bool, device=self.device))
-+        self.causal_add_mask = torch.where(tril, torch.tensor(0.0, device=self.device), torch.tensor(-1e9, device=self.device))
++        self.pos_arange = torch.arange(self.max_len, device=self.device)
 +        self.tok_buf = torch.zeros((1, 1), dtype=torch.long, device=self.device)
 +        self.pos_buf = torch.zeros((1,), dtype=torch.long, device=self.device)
 +        self.enc_k_t = None
@@ -99,7 +165,10 @@ diff --git a/generation_sheetsage2.py b/generation_sheetsage2.py
 +    def prefill(self, prefix_ids):
 +        P = prefix_ids.shape[1]
 +        pos = torch.arange(P, device=self.device) + self.pos_offset
-+        x = _F.embedding(prefix_ids, self.emb_w) + _F.embedding(pos, self.pos_w).unsqueeze(0)
++        emb = _F.embedding(prefix_ids, self.emb_w)
++        if self.embed_scale != 1.0:
++            emb = emb * self.embed_scale
++        x = emb + _F.embedding(pos, self.pos_w).unsqueeze(0)
 +        x = _F.layer_norm(x, (self.d_model,), self.ln_emb_w, self.ln_emb_b, self.ln_emb_eps)
 +        for i, L in enumerate(self.layers):
 +            xh = x.to(self.dtype)
@@ -116,14 +185,17 @@ diff --git a/generation_sheetsage2.py b/generation_sheetsage2.py
 +            ea_out = _F.scaled_dot_product_attention(eq, self.enc_k_t[i].transpose(-2, -1), self.enc_v[i])
 +            ea_out = _F.linear(ea_out.transpose(1, 2).reshape(1, P, self.d_model), L["ea_o_w"], L["ea_o_b"])
 +            x = _F.layer_norm(x + ea_out.float(), (self.d_model,), L["ea_ln_w"], L["ea_ln_b"], L["ea_ln_eps"])
-+            ff = _F.linear(_F.gelu(_F.linear(x.to(self.dtype), L["fc1_w"], L["fc1_b"])), L["fc2_w"], L["fc2_b"])
++            ff = _F.linear(_F.gelu(_F.linear(x.to(self.dtype), L["fc1_w"], L["fc1_b"]), approximate=self.gelu_approx), L["fc2_w"], L["fc2_b"])
 +            x = _F.layer_norm(x + ff.float(), (self.d_model,), L["ff_ln_w"], L["ff_ln_b"], L["ff_ln_eps"])
 +        return _F.linear(x[:, -1:].to(self.dtype), self.out_w).float()
 +
 +    def _step_impl(self):
-+        x = _F.embedding(self.tok_buf, self.emb_w) + _F.embedding(self.pos_buf + self.pos_offset, self.pos_w).unsqueeze(0)
++        emb = _F.embedding(self.tok_buf, self.emb_w)
++        if self.embed_scale != 1.0:
++            emb = emb * self.embed_scale
++        x = emb + _F.embedding(self.pos_buf + self.pos_offset, self.pos_w).unsqueeze(0)
 +        x = _F.layer_norm(x, (self.d_model,), self.ln_emb_w, self.ln_emb_b, self.ln_emb_eps)
-+        mask = self.causal_add_mask.index_select(0, self.pos_buf).view(1, 1, 1, self.max_len)
++        mask = torch.where(self.pos_arange <= self.pos_buf, 0.0, -1e9).view(1, 1, 1, self.max_len)
 +        for i, L in enumerate(self.layers):
 +            xh = x.to(self.dtype)
 +            qkv = _F.linear(xh, L["qkv_w"], L["qkv_b"]).view(1, 1, 3, self.n_heads, self.head_dim)
@@ -143,7 +215,7 @@ diff --git a/generation_sheetsage2.py b/generation_sheetsage2.py
 +            ea_out = torch.matmul(eprobs, self.enc_v[i])
 +            ea_out = _F.linear(ea_out.transpose(1, 2).reshape(1, 1, self.d_model), L["ea_o_w"], L["ea_o_b"])
 +            x = _F.layer_norm(x + ea_out.float(), (self.d_model,), L["ea_ln_w"], L["ea_ln_b"], L["ea_ln_eps"])
-+            ff = _F.linear(_F.gelu(_F.linear(x.to(self.dtype), L["fc1_w"], L["fc1_b"])), L["fc2_w"], L["fc2_b"])
++            ff = _F.linear(_F.gelu(_F.linear(x.to(self.dtype), L["fc1_w"], L["fc1_b"]), approximate=self.gelu_approx), L["fc2_w"], L["fc2_b"])
 +            x = _F.layer_norm(x + ff.float(), (self.d_model,), L["ff_ln_w"], L["ff_ln_b"], L["ff_ln_eps"])
 +        return _F.linear(x.to(self.dtype), self.out_w).float()
 +
@@ -174,7 +246,7 @@ diff --git a/generation_sheetsage2.py b/generation_sheetsage2.py
  def inference_autocast(device, dtype=torch.bfloat16):
      if device.type != "cuda" or dtype is None:
          return nullcontext()
-@@ -186,6 +338,57 @@
+@@ -186,6 +410,83 @@
      if memory is None:
          with inference_autocast(audio.device, autocast_dtype):
              memory = model.encode(audio)
@@ -183,6 +255,8 @@ diff --git a/generation_sheetsage2.py b/generation_sheetsage2.py
 +        and audio.device.type == "cuda"
 +        and autocast_dtype == torch.float16
 +        and step_callback is None
++        and len(prefix) <= int(max_sequence_length)
++        and _FastBartCudaGraphDecoder.supports(model)
 +    ):
 +        fast_dec = getattr(model, "_fast_cg_decoder", None)
 +        if fast_dec is None or fast_dec.max_len < int(max_sequence_length):
@@ -194,20 +268,44 @@ diff --git a/generation_sheetsage2.py b/generation_sheetsage2.py
 +        state = states[0]
 +        stop_time = stop_times[0]
 +        out_toks = output_tokens[0]
++        _expected_fields = ("payload_count", "in_shift", "shift_run", "incomplete", "last_field_index")
++        _missing = object()
++        _has_expected = all(getattr(state, name, _missing) is not _missing for name in _expected_fields)
++        _scalar_types = (bool, int, float, str, bytes, type(None))
++        _extra_fields = ()
++        if _has_expected and hasattr(state, "__dict__"):
++            _extra = {k: v for k, v in vars(state).items() if k not in _expected_fields and k != "tokenizer"}
++            if all(isinstance(v, _scalar_types) for v in _extra.values()):
++                _extra_fields = tuple(sorted(_extra))
++            else:
++                _has_expected = False
++        elif _has_expected:
++            _slots = getattr(type(state), "__slots__", ())
++            if isinstance(_slots, str):
++                _slots = (_slots,)
++            _extra_names = [k for k in _slots if k not in _expected_fields and k != "tokenizer"]
++            if all(isinstance(getattr(state, k, None), _scalar_types) for k in _extra_names):
++                _extra_fields = tuple(sorted(_extra_names))
++            else:
++                _has_expected = False
 +        mask_cache = {}
 +        logits = fast_dec.prefill(decoder_input)
 +        current_length = len(prefix)
 +        while current_length < int(max_sequence_length):
-+            key = (
-+                state.payload_count > 0,
-+                (state.payload_count > 0 or state.in_shift) and state.shift_run < 4,
-+                state.incomplete,
-+                state.last_field_index,
-+            )
-+            allowed = mask_cache.get(key)
-+            if allowed is None:
++            if _has_expected:
++                key = (
++                    state.payload_count > 0,
++                    (state.payload_count > 0 or state.in_shift) and state.shift_run < 4,
++                    state.incomplete,
++                    state.last_field_index,
++                    tuple(getattr(state, k) for k in _extra_fields),
++                )
++                allowed = mask_cache.get(key)
++                if allowed is None:
++                    allowed = state.allowed(logits.device)
++                    mask_cache[key] = allowed
++            else:
 +                allowed = state.allowed(logits.device)
-+                mask_cache[key] = allowed
 +            token = int(logits[0, 0].masked_fill(~allowed, float("-inf")).argmax())
 +            out_toks.append(token)
 +            finished = state.update(token)
@@ -225,7 +323,7 @@ diff --git a/generation_sheetsage2.py b/generation_sheetsage2.py
 +            if finished:
 +                break
 +            logits = fast_dec.step(token, current_length - 1)
-+        if out_toks[-1] != tokenizer.eos_token:
++        if not out_toks or out_toks[-1] != tokenizer.eos_token:
 +            out_toks.append(tokenizer.eos_token)
 +        return [torch.tensor(out_toks, dtype=torch.long)]
 +

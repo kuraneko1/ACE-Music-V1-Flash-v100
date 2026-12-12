@@ -271,15 +271,39 @@ function notePageVersion(response) {
     notice.showPopover();
   } catch { /* without popovers it is an ordinary fixed bar */ }
 }
-$("page-reload").onclick=()=>location.reload();
-// A page left open with nothing to do still notices, while it is on screen.
+async function clearSwAndReload() {
+  $("page-reload").disabled=true;
+  try {
+    if ("caches" in window) {
+      const keys=await caches.keys();
+      await Promise.all(keys.map((key)=>caches.delete(key)));
+    }
+    if ("serviceWorker" in navigator) {
+      const regs=await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map(async(reg)=>{
+        try { reg.active?.postMessage({type:"CLEAR_CACHES"}); } catch {}
+        try { await reg.update(); } catch {}
+      }));
+    }
+  } catch { /* ignore cleanup errors before reloading */ }
+  location.reload();
+}
+$("page-reload").onclick=clearSwAndReload;
+function checkPageVersion() {
+  fetch("/api/settings",{cache:"no-store"}).then(notePageVersion).catch(()=>{});
+}
+// Initialize pageVersion promptly alongside startup API calls and re-check while visible.
+checkPageVersion();
+document.addEventListener("visibilitychange",()=>{
+  if (document.visibilityState==="visible") checkPageVersion();
+});
 setInterval(()=>{
-  if (document.visibilityState==="visible") fetch("/api/settings").then(notePageVersion).catch(()=>{});
+  if (document.visibilityState==="visible") checkPageVersion();
 },30000);
 
 async function api(path, data) {
-  const response=await fetch(path,data===undefined?{}:{
-    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),
+  const response=await fetch(path,data===undefined?{cache:"no-store"}:{
+    method:"POST",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),
   });
   notePageVersion(response);
   if (!response.ok) {
@@ -495,6 +519,7 @@ $("cover-file").onchange=async(event)=>{
   if(!file||!active) return;
   try {
     const response=await fetch(`/api/sessions/${active.id}/cover`,{method:"POST",headers:{"Content-Type":file.type},body:file});
+    notePageVersion(response);
     if(!response.ok) throw new Error(t("error.request",{status:response.status}));
     active.song=await response.json();
     showSong();
@@ -1335,6 +1360,7 @@ $("cover-check").onclick=async()=>{
 // SheetSage2 still has to be installed: the action runs again after the install.
 async function songScore(id, retry) {
   const response=await fetch(`/api/sessions/${id}/score`,{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+  notePageVersion(response);
   const body=await response.json().catch(()=>({}));
   if(response.status===409&&body.install) { error(""); askInstall(retry); return null; }
   if(!response.ok) throw new Error(body.error||t("error.request",{status:response.status}));
@@ -1423,6 +1449,7 @@ $("upload-file").onchange=async(e)=>{
     const response=await fetch("/api/library/upload",{method:"POST",body:file,headers:{
       "Content-Type":file.type||"application/octet-stream","X-Filename":encodeURIComponent(file.name),
       "X-Workspace":encodeURIComponent(workspace||"default")}});
+    notePageVersion(response);
     if(!response.ok) throw new Error((await response.json().catch(()=>({}))).error||t("error.request",{status:response.status}));
     const version=await response.json();
     $("history-status").textContent="";

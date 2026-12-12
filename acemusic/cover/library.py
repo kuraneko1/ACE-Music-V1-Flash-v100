@@ -120,7 +120,7 @@ class SheetSage2:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                env={k: v for k, v in child_environment().items() if k not in ("PYTHONPATH", "PYTHONHOME") },
+                env={k: v for k, v in child_environment().items() if k not in ("PYTHONPATH", "PYTHONHOME")},
             )
             if done.returncode != 0 or not result.is_file():
                 # The last lines of SheetSage2's own error are what the user needs to see.

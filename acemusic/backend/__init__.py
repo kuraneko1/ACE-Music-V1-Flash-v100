@@ -464,8 +464,8 @@ def add_model_arguments(parser):
     parser.add_argument("--audio-device", help="PyTorch device, for example cuda, mps or cpu")
     parser.add_argument(
         "--lm-device",
-        help="Transformers baseline device, for example cuda, mps or cpu "
-        "(default: the first available of cuda, mps, cpu)",
+        help="LM worker device for cpp, nanovllm or transformers, "
+        "for example cuda, cuda:0, CUDA0, mps or cpu (default: auto)",
     )
     parser.add_argument(
         "--bits",

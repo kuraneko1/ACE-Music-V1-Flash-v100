@@ -701,6 +701,7 @@ button,summary,.segment label,.switch,.cover-button { touch-action:manipulation 
 
 @media (max-width:860px) {
   .top {
+    position:relative;
     padding:calc(10px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 6px calc(12px + env(safe-area-inset-left));
     gap:8px 10px;
   }
@@ -709,9 +710,10 @@ button,summary,.segment label,.switch,.cover-button { touch-action:manipulation 
   .top-right { flex-wrap:wrap; justify-content:flex-end; gap:6px; min-width:0; max-width:100%; white-space:normal }
   .top-right button,.top-right select { height:34px; font-size:13px }
   #language { width:auto; max-width:120px; padding:0 28px 0 10px !important; background-position:right 10px center }
+  .model { position:static }
   .model-menu {
-    position:fixed; left:12px; right:12px; width:auto; max-width:none;
-    top:calc(58px + env(safe-area-inset-top)); z-index:40;
+    position:absolute; left:calc(12px + env(safe-area-inset-left)); right:calc(12px + env(safe-area-inset-right)); width:auto; max-width:none;
+    top:calc(100% + 6px); z-index:40;
   }
   .shell {
     padding:8px calc(8px + env(safe-area-inset-right)) 12px calc(8px + env(safe-area-inset-left));

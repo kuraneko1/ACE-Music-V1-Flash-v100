@@ -331,9 +331,11 @@ static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
     mixed = ggml_silu(ctx, mixed);
 
     // Queries and keys are scaled to unit length per head: x * rsqrt(sum(x * x) + 1e-6).
+    // rms_norm(x, 1e-6 / D) / sqrt(D) = x * rsqrt(sum(x * x) + 1e-6), matching the MLX/PyTorch reference.
     const size_t         nb = mixed->nb[0], row = mixed->nb[1];
     struct ggml_tensor * qk_view = ggml_view_3d(ctx, mixed, D, 2 * H, S, D * nb, row, 0);
-    struct ggml_tensor * qk_unit = ggml_l2_norm(ctx, qk_view, 1e-6f);
+    struct ggml_tensor * qk_unit =
+        ggml_scale(ctx, ggml_rms_norm(ctx, qk_view, 1e-6f / (float) D), 1.0f / std::sqrt((float) D));
     const size_t         u_row   = qk_unit->nb[2];
     struct ggml_tensor * q = ggml_view_4d(ctx, qk_unit, D, H, S, 1, D * nb, u_row, u_row * S, 0);
     struct ggml_tensor * k = ggml_view_4d(ctx, qk_unit, D, H, S, 1, D * nb, u_row, u_row * S, key * nb);

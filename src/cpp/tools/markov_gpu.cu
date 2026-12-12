@@ -55,40 +55,41 @@ __global__ void markov_correct_f16_max_kernel(
         int *         __restrict__ d_max_bits,
         const int count,
         const int rank8) {
-    const int row = blockIdx.x * rows_per_block + threadIdx.y;
-    if (row >= count) {
-        return;
-    }
-    const int lane = threadIdx.x;
-    const uint4 *  __restrict__ w2_row8 = reinterpret_cast<const uint4 *>(w2 + (size_t) row * (rank8 << 3));
-    const float4 * __restrict__ ch4     = reinterpret_cast<const float4 *>(change);
+    const int  row   = blockIdx.x * rows_per_block + threadIdx.y;
+    const int  lane  = threadIdx.x;
+    const bool valid = (row < count);
 
     float sum = 0.0f;
-    for (int col8 = lane; col8 < rank8; col8 += 32) {
-        const uint4  vw = w2_row8[col8];
-        const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&vw.x));
-        const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&vw.y));
-        const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&vw.z));
-        const float2 f3 = __half22float2(*reinterpret_cast<const half2 *>(&vw.w));
-        const float4 c0 = ch4[2 * col8];
-        const float4 c1 = ch4[2 * col8 + 1];
-        sum = fmaf(f0.x, c0.x, sum);
-        sum = fmaf(f0.y, c0.y, sum);
-        sum = fmaf(f1.x, c0.z, sum);
-        sum = fmaf(f1.y, c0.w, sum);
-        sum = fmaf(f2.x, c1.x, sum);
-        sum = fmaf(f2.y, c1.y, sum);
-        sum = fmaf(f3.x, c1.z, sum);
-        sum = fmaf(f3.y, c1.w, sum);
-    }
+    if (valid) {
+        const uint4 *  __restrict__ w2_row8 = reinterpret_cast<const uint4 *>(w2 + (size_t) row * (rank8 << 3));
+        const float4 * __restrict__ ch4     = reinterpret_cast<const float4 *>(change);
 
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        sum += __shfl_xor_sync(0xffffffff, sum, offset);
+        for (int col8 = lane; col8 < rank8; col8 += 32) {
+            const uint4  vw = w2_row8[col8];
+            const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&vw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&vw.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&vw.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const half2 *>(&vw.w));
+            const float4 c0 = ch4[2 * col8];
+            const float4 c1 = ch4[2 * col8 + 1];
+            sum = fmaf(f0.x, c0.x, sum);
+            sum = fmaf(f0.y, c0.y, sum);
+            sum = fmaf(f1.x, c0.z, sum);
+            sum = fmaf(f1.y, c0.w, sum);
+            sum = fmaf(f2.x, c1.x, sum);
+            sum = fmaf(f2.y, c1.y, sum);
+            sum = fmaf(f3.x, c1.z, sum);
+            sum = fmaf(f3.y, c1.w, sum);
+        }
+
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xffffffff, sum, offset);
+        }
     }
 
     __shared__ float s_bmax[rows_per_block];
-    if (lane == 0) {
+    if (valid && lane == 0) {
         const float v = logits_in[row] + sum;
         logits_out[row] = v;
         s_bmax[threadIdx.y] = v;
@@ -206,10 +207,19 @@ static void markov_gpu_free() {
     g_mg = {};
 }
 
+static bool check_cuda(cudaError_t err, const char * what) {
+    if (err == cudaSuccess) {
+        return true;
+    }
+    fprintf(stderr, "[LM] markov GPU error (%s): %s\n", what, cudaGetErrorString(err));
+    return false;
+}
+
 } // namespace
 
-extern "C" int markov_gpu_init(int device_id, const uint16_t * h_w2_fp16, int count, int rank, int max_pos) {
-    if ((rank & 7) != 0 || count <= 0 || max_pos <= 0) {
+extern "C" int markov_gpu_init(int device_id, const uint16_t * h_w2_fp16, int count, int rank, int max_pos,
+                               int * out_device) {
+    if (!h_w2_fp16 || rank <= 0 || (rank & 7) != 0 || count <= 0 || max_pos <= 0) {
         return 0;
     }
     if (device_id < 0) {
@@ -217,7 +227,7 @@ extern "C" int markov_gpu_init(int device_id, const uint16_t * h_w2_fp16, int co
             device_id = 0;
         }
     }
-    if (cudaSetDevice(device_id) != cudaSuccess) {
+    if (!check_cuda(cudaSetDevice(device_id), "init cudaSetDevice")) {
         return 0;
     }
     markov_gpu_free();
@@ -226,7 +236,7 @@ extern "C" int markov_gpu_init(int device_id, const uint16_t * h_w2_fp16, int co
     g_mg.rank    = rank;
     g_mg.max_pos = max_pos;
 
-    if (cudaStreamCreateWithFlags(&g_mg.stream, cudaStreamNonBlocking) != cudaSuccess) {
+    if (!check_cuda(cudaStreamCreateWithFlags(&g_mg.stream, cudaStreamNonBlocking), "init cudaStreamCreateWithFlags")) {
         markov_gpu_free();
         return 0;
     }
@@ -235,69 +245,117 @@ extern "C" int markov_gpu_init(int device_id, const uint16_t * h_w2_fp16, int co
     const size_t all_bytes = (size_t) max_pos * row_bytes;
     const size_t ch_bytes  = (size_t) rank * sizeof(float);
 
-    if (cudaMalloc(&g_mg.d_w2, w2_bytes) != cudaSuccess ||
-        cudaMalloc(&g_mg.d_logits_all, all_bytes) != cudaSuccess ||
-        cudaMalloc(&g_mg.d_out, row_bytes) != cudaSuccess ||
-        cudaMalloc(&g_mg.d_change, ch_bytes) != cudaSuccess ||
-        cudaMalloc(&g_mg.d_max_bits, sizeof(int)) != cudaSuccess ||
-        cudaMalloc(&g_mg.d_hist, MARKOV_HIST_BINS * sizeof(int)) != cudaSuccess ||
-        cudaMalloc(&g_mg.d_cand, sizeof(MarkovCandHeader)) != cudaSuccess ||
-        cudaHostAlloc(&g_mg.h_logits_all, all_bytes, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&g_mg.h_out, row_bytes, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&g_mg.h_change, ch_bytes, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&g_mg.h_cand, sizeof(MarkovCandHeader), cudaHostAllocDefault) != cudaSuccess) {
+    if (!check_cuda(cudaMalloc(&g_mg.d_w2, w2_bytes), "init cudaMalloc d_w2") ||
+        !check_cuda(cudaMalloc(&g_mg.d_logits_all, all_bytes), "init cudaMalloc d_logits_all") ||
+        !check_cuda(cudaMalloc(&g_mg.d_out, row_bytes), "init cudaMalloc d_out") ||
+        !check_cuda(cudaMalloc(&g_mg.d_change, ch_bytes), "init cudaMalloc d_change") ||
+        !check_cuda(cudaMalloc(&g_mg.d_max_bits, sizeof(int)), "init cudaMalloc d_max_bits") ||
+        !check_cuda(cudaMalloc(&g_mg.d_hist, MARKOV_HIST_BINS * sizeof(int)), "init cudaMalloc d_hist") ||
+        !check_cuda(cudaMalloc(&g_mg.d_cand, sizeof(MarkovCandHeader)), "init cudaMalloc d_cand") ||
+        !check_cuda(cudaHostAlloc(&g_mg.h_logits_all, all_bytes, cudaHostAllocDefault), "init cudaHostAlloc h_logits_all") ||
+        !check_cuda(cudaHostAlloc(&g_mg.h_out, row_bytes, cudaHostAllocDefault), "init cudaHostAlloc h_out") ||
+        !check_cuda(cudaHostAlloc(&g_mg.h_change, ch_bytes, cudaHostAllocDefault), "init cudaHostAlloc h_change") ||
+        !check_cuda(cudaHostAlloc(&g_mg.h_cand, sizeof(MarkovCandHeader), cudaHostAllocDefault), "init cudaHostAlloc h_cand")) {
         markov_gpu_free();
         return 0;
     }
-    if (cudaMemcpyAsync(g_mg.d_w2, h_w2_fp16, w2_bytes, cudaMemcpyHostToDevice, g_mg.stream) != cudaSuccess ||
-        cudaStreamSynchronize(g_mg.stream) != cudaSuccess) {
+    if (!check_cuda(cudaMemcpyAsync(g_mg.d_w2, h_w2_fp16, w2_bytes, cudaMemcpyHostToDevice, g_mg.stream), "init cudaMemcpyAsync d_w2") ||
+        !check_cuda(cudaStreamSynchronize(g_mg.stream), "init cudaStreamSynchronize")) {
         markov_gpu_free();
         return 0;
+    }
+    if (out_device) {
+        *out_device = g_mg.device;
     }
     return 1;
 }
 
-extern "C" void markov_gpu_upload_round(const float * const * logits_slices, int n_pos) {
-    if (!g_mg.d_w2 || n_pos <= 0) return;
-    if (n_pos > g_mg.max_pos) n_pos = g_mg.max_pos;
+extern "C" int markov_gpu_upload_round(int start_pos, const float * const * logits_slices, int n_pos) {
+    if (!g_mg.d_w2 || !logits_slices || start_pos < 0 || n_pos <= 0 || start_pos >= g_mg.max_pos) {
+        return 0;
+    }
+    if (start_pos + n_pos > g_mg.max_pos) {
+        n_pos = g_mg.max_pos - start_pos;
+    }
+    for (int p = 0; p < n_pos; ++p) {
+        if (!logits_slices[p]) {
+            return 0;
+        }
+    }
     const size_t row_bytes = (size_t) g_mg.count * sizeof(float);
     for (int p = 0; p < n_pos; ++p) {
-        std::memcpy(g_mg.h_logits_all + (size_t) p * g_mg.count, logits_slices[p], row_bytes);
+        std::memcpy(g_mg.h_logits_all + (size_t) (start_pos + p) * g_mg.count, logits_slices[p], row_bytes);
     }
-    cudaSetDevice(g_mg.device);
-    cudaMemcpyAsync(g_mg.d_logits_all, g_mg.h_logits_all, (size_t) n_pos * row_bytes,
-                    cudaMemcpyHostToDevice, g_mg.stream);
+    if (!check_cuda(cudaSetDevice(g_mg.device), "upload cudaSetDevice") ||
+        !check_cuda(cudaMemcpyAsync(g_mg.d_logits_all + (size_t) start_pos * g_mg.count,
+                                    g_mg.h_logits_all + (size_t) start_pos * g_mg.count,
+                                    (size_t) n_pos * row_bytes, cudaMemcpyHostToDevice, g_mg.stream),
+                    "upload cudaMemcpyAsync")) {
+        markov_gpu_free();
+        return -2;
+    }
+    return 1;
 }
 
 extern "C" const float * markov_gpu_correct_pos(int pos, const float * change) {
-    if (!g_mg.d_w2 || pos < 0 || pos >= g_mg.max_pos) return nullptr;
-    cudaSetDevice(g_mg.device);
+    if (!g_mg.d_w2 || pos < 0 || pos >= g_mg.max_pos || !change) return nullptr;
+    if (!check_cuda(cudaSetDevice(g_mg.device), "correct_pos cudaSetDevice")) {
+        markov_gpu_free();
+        return nullptr;
+    }
     std::memcpy(g_mg.h_change, change, (size_t) g_mg.rank * sizeof(float));
-    cudaMemcpyAsync(g_mg.d_change, g_mg.h_change, (size_t) g_mg.rank * sizeof(float),
-                    cudaMemcpyHostToDevice, g_mg.stream);
+    if (!check_cuda(cudaMemcpyAsync(g_mg.d_change, g_mg.h_change, (size_t) g_mg.rank * sizeof(float),
+                                    cudaMemcpyHostToDevice, g_mg.stream),
+                    "correct_pos cudaMemcpyAsync H2D")) {
+        markov_gpu_free();
+        return nullptr;
+    }
     constexpr int rows_per_block = 4;
     const dim3 grid((unsigned) ((g_mg.count + rows_per_block - 1) / rows_per_block), 1, 1);
     const dim3 block(32, rows_per_block, 1);
     markov_correct_f16_max_kernel<rows_per_block><<<grid, block, 0, g_mg.stream>>>(
         g_mg.d_w2, g_mg.d_logits_all + (size_t) pos * g_mg.count, g_mg.d_change, g_mg.d_out,
         nullptr, g_mg.count, g_mg.rank >> 3);
-    cudaMemcpyAsync(g_mg.h_out, g_mg.d_out, (size_t) g_mg.count * sizeof(float),
-                    cudaMemcpyDeviceToHost, g_mg.stream);
-    cudaStreamSynchronize(g_mg.stream);
+    if (!check_cuda(cudaGetLastError(), "correct_pos kernel launch") ||
+        !check_cuda(cudaMemcpyAsync(g_mg.h_out, g_mg.d_out, (size_t) g_mg.count * sizeof(float),
+                                    cudaMemcpyDeviceToHost, g_mg.stream),
+                    "correct_pos cudaMemcpyAsync D2H") ||
+        !check_cuda(cudaStreamSynchronize(g_mg.stream), "correct_pos cudaStreamSynchronize")) {
+        markov_gpu_free();
+        return nullptr;
+    }
     return g_mg.h_out;
 }
 
 // Returns number of sparse candidates in (*out_vals, *out_ids) if <= MARKOV_MAX_CAND (guaranteed >= k_fetch),
-// or -1 if fallback to full d_out (already copied into *out_full) is needed.
+// -1 if fallback to full d_out (already copied into *out_full) is needed,
+// 0 on non-fatal invalid arguments (CPU fallback), or -2 on fatal CUDA error (GPU state freed).
 extern "C" int markov_gpu_correct_topk_pos(
         int pos, const float * change, int k_fetch,
         const float ** out_vals, const int ** out_ids, const float ** out_full) {
-    if (!g_mg.d_w2 || pos < 0 || pos >= g_mg.max_pos) return 0;
-    cudaSetDevice(g_mg.device);
+    if (out_vals) *out_vals = nullptr;
+    if (out_ids)  *out_ids  = nullptr;
+    if (out_full) *out_full = nullptr;
+    if (!g_mg.d_w2 || pos < 0 || pos >= g_mg.max_pos || !change || k_fetch <= 0 ||
+        !out_vals || !out_ids || !out_full) {
+        return 0;
+    }
+    if (!check_cuda(cudaSetDevice(g_mg.device), "correct_topk cudaSetDevice")) {
+        markov_gpu_free();
+        return -2;
+    }
     std::memcpy(g_mg.h_change, change, (size_t) g_mg.rank * sizeof(float));
-    cudaMemcpyAsync(g_mg.d_change, g_mg.h_change, (size_t) g_mg.rank * sizeof(float),
-                    cudaMemcpyHostToDevice, g_mg.stream);
+    if (!check_cuda(cudaMemcpyAsync(g_mg.d_change, g_mg.h_change, (size_t) g_mg.rank * sizeof(float),
+                                    cudaMemcpyHostToDevice, g_mg.stream),
+                    "correct_topk cudaMemcpyAsync H2D")) {
+        markov_gpu_free();
+        return -2;
+    }
     markov_reset_ctrl_kernel<<<1, 64, 0, g_mg.stream>>>(g_mg.d_max_bits, g_mg.d_hist, &g_mg.d_cand->count);
+    if (!check_cuda(cudaGetLastError(), "correct_topk reset_ctrl launch")) {
+        markov_gpu_free();
+        return -2;
+    }
 
     constexpr int rows_per_block = 4;
     const dim3 grid((unsigned) ((g_mg.count + rows_per_block - 1) / rows_per_block), 1, 1);
@@ -305,13 +363,30 @@ extern "C" int markov_gpu_correct_topk_pos(
     markov_correct_f16_max_kernel<rows_per_block><<<grid, block, 0, g_mg.stream>>>(
         g_mg.d_w2, g_mg.d_logits_all + (size_t) pos * g_mg.count, g_mg.d_change, g_mg.d_out,
         g_mg.d_max_bits, g_mg.count, g_mg.rank >> 3);
+    if (!check_cuda(cudaGetLastError(), "correct_topk correct_f16_max launch")) {
+        markov_gpu_free();
+        return -2;
+    }
 
     markov_hist_kernel<<<64, 256, 0, g_mg.stream>>>(g_mg.d_out, g_mg.d_max_bits, g_mg.d_hist, g_mg.count);
+    if (!check_cuda(cudaGetLastError(), "correct_topk hist launch")) {
+        markov_gpu_free();
+        return -2;
+    }
     markov_collect_kernel<<<64, 256, 0, g_mg.stream>>>(
         g_mg.d_out, g_mg.d_max_bits, g_mg.d_hist, g_mg.d_cand, g_mg.count, k_fetch);
+    if (!check_cuda(cudaGetLastError(), "correct_topk collect launch")) {
+        markov_gpu_free();
+        return -2;
+    }
 
-    cudaMemcpyAsync(g_mg.h_cand, g_mg.d_cand, sizeof(MarkovCandHeader), cudaMemcpyDeviceToHost, g_mg.stream);
-    cudaStreamSynchronize(g_mg.stream);
+    if (!check_cuda(cudaMemcpyAsync(g_mg.h_cand, g_mg.d_cand, sizeof(MarkovCandHeader),
+                                    cudaMemcpyDeviceToHost, g_mg.stream),
+                    "correct_topk cudaMemcpyAsync cand") ||
+        !check_cuda(cudaStreamSynchronize(g_mg.stream), "correct_topk cudaStreamSynchronize cand")) {
+        markov_gpu_free();
+        return -2;
+    }
 
     const int n_cand = g_mg.h_cand->count;
     if (n_cand >= k_fetch && n_cand <= MARKOV_MAX_CAND) {
@@ -320,9 +395,13 @@ extern "C" int markov_gpu_correct_topk_pos(
         return n_cand;
     }
     // Fallback: copy full d_out
-    cudaMemcpyAsync(g_mg.h_out, g_mg.d_out, (size_t) g_mg.count * sizeof(float),
-                    cudaMemcpyDeviceToHost, g_mg.stream);
-    cudaStreamSynchronize(g_mg.stream);
+    if (!check_cuda(cudaMemcpyAsync(g_mg.h_out, g_mg.d_out, (size_t) g_mg.count * sizeof(float),
+                                    cudaMemcpyDeviceToHost, g_mg.stream),
+                    "correct_topk cudaMemcpyAsync full") ||
+        !check_cuda(cudaStreamSynchronize(g_mg.stream), "correct_topk cudaStreamSynchronize full")) {
+        markov_gpu_free();
+        return -2;
+    }
     *out_full = g_mg.h_out;
     return -1;
 }

@@ -15,7 +15,30 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <script>
     if (location.protocol === "file:") document.documentElement.classList.add("local-file");
-    else if ("serviceWorker" in navigator) window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
+    else {
+      const noswParam = new URLSearchParams(location.search).get("nosw");
+      if (noswParam === "1") { try { localStorage.setItem("acemusic:nosw", "1"); } catch {} }
+      else if (noswParam === "0") { try { localStorage.removeItem("acemusic:nosw"); } catch {} }
+      let storedNosw = false;
+      try { storedNosw = localStorage.getItem("acemusic:nosw") === "1"; } catch {}
+      const disableSw = noswParam === "1" || (noswParam !== "0" && storedNosw);
+      if (disableSw) {
+        if ("serviceWorker" in navigator) {
+          navigator.serviceWorker.getRegistrations()
+            .then((rs) => Promise.all(rs.map((r) => r.unregister())))
+            .catch(() => {});
+        }
+        if ("caches" in window) {
+          caches.keys()
+            .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+            .catch(() => {});
+        }
+      } else if ("serviceWorker" in navigator) {
+        window.addEventListener("load", () => {
+          navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" }).catch(() => {});
+        });
+      }
+    }
   </script>
   <style>
     #file-launch { display:none }

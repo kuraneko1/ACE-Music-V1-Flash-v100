@@ -1,5 +1,11 @@
 {
+  "macos-arm64-metal": {
+    "os": "macos-15",
+    "flags": ["-DGGML_METAL=ON", "-DCMAKE_OSX_ARCHITECTURES=arm64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0"]
+  },
   "linux-x64-cpu": {"os": "ubuntu-22.04"},
   "linux-arm64-cpu": {"os": "ubuntu-22.04-arm"},
-  "linux-x64-vulkan": {"os": "ubuntu-24.04", "flags": ["-DGGML_VULKAN=ON"], "sdk": "linux-x64-vulkan.sh"}
+  "linux-x64-vulkan": {"os": "ubuntu-24.04", "flags": ["-DGGML_VULKAN=ON"], "sdk": "linux-x64-vulkan.sh"},
+  "windows-x64-cpu": {"os": "windows-2022"},
+  "windows-x64-vulkan": {"os": "windows-2022", "flags": ["-DGGML_VULKAN=ON"], "sdk": "windows-x64-vulkan.ps1"}
 }

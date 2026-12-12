@@ -1,7 +1,10 @@
 """Resident looped language model on llama.cpp."""
 
 import argparse
+from collections.abc import Mapping
+import os
 from pathlib import Path
+import re
 
 from ...lm import contract
 from ...lm.loop_config import loop_depth, ortho_epsilon
@@ -35,13 +38,24 @@ class AceMusicFlashLoopLM(LMStages):
     # length of 0 decodes without the draft model, which is then not even loaded.
     draft = {"plan": DRAFT_TEXT, "abc": DRAFT_TEXT, "music": DRAFT_MUSIC}
 
-    def __init__(self, model, drafter=None, draft_text=DRAFT_TEXT, draft_music=DRAFT_MUSIC, *, checkpoint=None):
+    def __init__(
+        self,
+        model,
+        drafter=None,
+        draft_text=DRAFT_TEXT,
+        draft_music=DRAFT_MUSIC,
+        *,
+        checkpoint=None,
+        gpu_layers=None,
+    ):
         # Plan and the score are text stages; the music stage is the music-token range.
         self.loop_depth = loop_depth()
         self.draft = {"plan": draft_text, "abc": draft_text, "music": draft_music}
         # Without proposals the program never reads the draft model, so it is not loaded either.
         drafting = drafter is not None and any(self.draft.values())
         command = [LM_PROGRAM, "--model", model, "--context", CONTEXT]
+        if gpu_layers is not None:
+            command.extend(["--gpu-layers", str(gpu_layers)])
         if drafting:
             command.extend(["--drafter", drafter])
         expected_epsilon = None
@@ -134,6 +148,41 @@ class AceMusicFlashLoopLM(LMStages):
         self.program.close()
 
 
+def resolve_cpp_device(device: str | None, env: Mapping[str, str] | None = None) -> tuple[str | None, int | None]:
+    """Resolve ``--device`` for ``acemusic-lm`` into ``(CUDA_VISIBLE_DEVICES, gpu_layers)``.
+
+    Accepted forms (case-insensitive):
+    - ``None``: leave environment and GPU layer offloading untouched.
+    - ``"cpu"``: offload zero layers to GPU (``--gpu-layers 0``).
+    - ``"cuda"``: logical CUDA device ``0``.
+    - ``"cuda<n>"`` or ``"cuda:<n>"`` (``n >= 0``): logical CUDA device ``n``, remapped
+      through ``CUDA_VISIBLE_DEVICES`` when that variable is already set.
+    """
+    if device is None:
+        return None, None
+    lower = device.strip().lower()
+    if lower == "cpu":
+        return None, 0
+    match = re.fullmatch(r"cuda(?::?(\d+))?", lower)
+    if not match:
+        raise ValueError(
+            f"Unsupported --device {device!r} for llama.cpp; expected cpu, cuda, cuda:<n>, or CUDA<n>"
+        )
+    index = int(match.group(1) or 0)
+    environ = os.environ if env is None else env
+    visible_raw = environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if visible_raw:
+        visible = [entry.strip() for entry in visible_raw.split(",") if entry.strip()]
+        if not visible:
+            raise ValueError(f"CUDA_VISIBLE_DEVICES={environ.get('CUDA_VISIBLE_DEVICES')!r} has no visible devices")
+        if index >= len(visible):
+            raise ValueError(
+                f"CUDA device index {index} is out of range for CUDA_VISIBLE_DEVICES={visible_raw!r}"
+            )
+        return visible[index], None
+    return str(index), None
+
+
 def main():
     """Start the resident llama.cpp language model."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -152,13 +201,20 @@ def main():
         default=DRAFT_MUSIC,
         help=f"proposals per round for music tokens, 0 to {DRAFT_MAX}; 0 disables drafting (default: {DRAFT_MUSIC})",
     )
-    parser.add_argument("--device", default=None, help="ggml device, for example CUDA0 or CUDA1")
+    parser.add_argument("--device", default=None, help="device for llama.cpp, for example CUDA0, cuda:1, or cpu")
     args = parser.parse_args()
-    if args.device and args.device.upper().startswith("CUDA") and args.device[4:].isdigit():
-        import os
-        os.environ["CUDA_VISIBLE_DEVICES"] = args.device[4:]
+    cuda_visible_devices, gpu_layers = resolve_cpp_device(args.device)
+    if cuda_visible_devices is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices
     serve(
-        lambda: AceMusicFlashLoopLM(args.model, args.drafter, args.draft_text, args.draft_music, checkpoint=args.checkpoint),
+        lambda: AceMusicFlashLoopLM(
+            args.model,
+            args.drafter,
+            args.draft_text,
+            args.draft_music,
+            checkpoint=args.checkpoint,
+            gpu_layers=gpu_layers,
+        ),
         args.checkpoint,
         backend="cpp",
     )

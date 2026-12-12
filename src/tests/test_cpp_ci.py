@@ -73,9 +73,41 @@ class CppCI(unittest.TestCase):
     def test_independent_device_changes(self):
         self.write("src/cpp/ci/linux-x64-vulkan.sh", "changed SDK")
         self.assertEqual(self.selected(), {"linux-x64-vulkan"})
-        self.targets["linux-arm64-cpu"]["flags"] = ["-DNEW_OPTION=ON"]
+        self.write("src/cpp/ci/windows-x64-vulkan.ps1", "changed Windows SDK")
+        self.assertEqual(self.selected(), {"linux-x64-vulkan", "windows-x64-vulkan"})
+        self.targets["macos-arm64-metal"]["flags"].append("-DNEW_OPTION=ON")
         self.write(TARGETS, json.dumps(self.targets))
-        self.assertEqual(self.selected(), {"linux-x64-vulkan", "linux-arm64-cpu"})
+        self.assertEqual(
+            self.selected(),
+            {"linux-x64-vulkan", "windows-x64-vulkan", "macos-arm64-metal"},
+        )
+        self.write("src/cpp/ci/windows/action.yml", "changed compiler setup")
+        self.assertEqual(
+            self.selected(),
+            {
+                "linux-x64-vulkan",
+                "macos-arm64-metal",
+                "windows-x64-cpu",
+                "windows-x64-vulkan",
+            },
+        )
+
+    def test_markov_gpu_changes_select_all_targets(self):
+        self.write("src/cpp/tools/markov_gpu.cu", "added")
+        self.assertEqual(self.selected(), set(self.targets))
+        base_with_cu = self.tree()
+        self.write("src/cpp/tools/markov_gpu.cu", '#include "markov.h"')
+        self.write("src/cpp/src/markov.h")
+        self.assertEqual(
+            {row["package"] for row in build_matrix(self.tree(), base_with_cu)["include"]},
+            set(self.targets),
+        )
+        base_with_header = self.tree()
+        self.write("src/cpp/src/markov.h", "changed")
+        self.assertEqual(
+            {row["package"] for row in build_matrix(self.tree(), base_with_header)["include"]},
+            set(self.targets),
+        )
 
     def test_release_uses_the_same_cache_keys_as_the_matching_source_tree(self):
         rows = build_matrix(self.base)["include"]

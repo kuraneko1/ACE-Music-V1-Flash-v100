@@ -42,6 +42,8 @@ def native_packages(revision):
     if ".gitattributes" in tree:
         common.add(".gitattributes")
     pending = list(WORKERS)
+    if "src/cpp/tools/markov_gpu.cu" in tree:
+        pending.append("src/cpp/tools/markov_gpu.cu")
     while pending:
         path = pending.pop()
         if path in common:

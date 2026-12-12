@@ -16,10 +16,22 @@ Both write one JSON object to ``--result`` (default: standard output).
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+
+def resolve_checkpoint(root: Path):
+    """Select ``SheetSage2-merged`` when complete (unless disabled), else ``SheetSage2``."""
+    model_dir = root / "SheetSage2"
+    merged_dir = root / "SheetSage2-merged"
+    flag = os.environ.get("ACEMUSIC_SHEETSAGE2_MERGED", "").strip().lower()
+    use_merged = flag not in ("0", "false", "no", "off")
+    if use_merged and (merged_dir / "config.json").is_file() and (merged_dir / "model.safetensors").is_file():
+        return "SheetSage2-merged", merged_dir, True
+    return "SheetSage2", model_dir, False
 
 
 def device_name(torch):
@@ -76,7 +88,7 @@ def main():
     parser.add_argument("--melody-only", action="store_true")
     parser.add_argument("--result", type=Path)
     args = parser.parse_args()
-    model_dir = args.root / "SheetSage2"
+    checkpoint_name, checkpoint_dir, is_merged = resolve_checkpoint(args.root)
     encoder_dir = args.root / "MERT-v2-FullSong"
 
     enable_musa()
@@ -85,13 +97,19 @@ def main():
     from transformers import AutoModel
 
     if args.check:
-        missing = [
-            name for name in ("config.json", "model.safetensors", "infer.py") if not (model_dir / name).is_file()
-        ]
+        required = (
+            ("config.json", "model.safetensors") if is_merged else ("config.json", "model.safetensors", "infer.py")
+        )
+        missing = [name for name in required if not (checkpoint_dir / name).is_file()]
         result = {
             "ok": not missing,
-            "missing": [f"SheetSage2/{name}" for name in missing],
-            "encoder": "MERT-v2-FullSong" if (encoder_dir / "model.safetensors").is_file() else "huggingface cache",
+            "missing": [f"{checkpoint_name}/{name}" for name in missing],
+            "checkpoint": checkpoint_name,
+            "encoder": (
+                "merged"
+                if is_merged
+                else ("MERT-v2-FullSong" if (encoder_dir / "model.safetensors").is_file() else "huggingface cache")
+            ),
             "device": device_name(torch),
             "torch": torch.__version__,
             "transformers": transformers.__version__,
@@ -100,12 +118,11 @@ def main():
     else:
         device = device_name(torch)
         started = time.perf_counter()
-        merged_dir = args.root / "SheetSage2-merged"
-        if (merged_dir / "model.safetensors").is_file():
-            model = AutoModel.from_pretrained(str(merged_dir), trust_remote_code=True).eval().to(device)
+        if is_merged:
+            model = AutoModel.from_pretrained(str(checkpoint_dir), trust_remote_code=True).eval().to(device)
         else:
             extra = {"base_model_path": str(encoder_dir)} if (encoder_dir / "model.safetensors").is_file() else {}
-            model = AutoModel.from_pretrained(str(model_dir), trust_remote_code=True, **extra).eval().to(device)
+            model = AutoModel.from_pretrained(str(checkpoint_dir), trust_remote_code=True, **extra).eval().to(device)
         loaded = time.perf_counter()
         output = model.transcribe(str(args.audio), output_dir=str(args.out), melody_only=args.melody_only)
         result = {

@@ -17,19 +17,21 @@ Drop-in FP16/FP32 GGUF weights + tokenizers/configs: **[higa2515/ACE-Music-V1-Fl
 
 ### Key Changes from Upstream (`54cc099`)
 
-- **Volta `sm_70` CUDA/C++ Engine (`src/cpp/llama.patch`, `dit.h`, `audio-decoder.h`)**: Fixes the `sm_70` DiT FlashAttention crash, restores Volta FP16 Tensor Core GEMM paths, tunes CUDA kernels for V100 HBM2 bandwidth, and fixes a CUDA null-mask dereference in `fattn.cu` (`503f4dd`).
-- **Bit-Exact LM & AudioDecoder Optimizations (`d97f66e`)**: Adds GPU Sparse Top-K Markov head correction (`markov_gpu.cu`), GPU `argmax`/`concat`, and AudioDecoder `Bias+Snake` / `Residual Add+Bias` graph fusions (100% bit-exact vs. earlier V100 `build-sm70`).
-- **SheetSage2 V100 Patch (`patches/sheetsage2-v100.patch`)**: Volta FP16 auto-selection + CUDA Graph decoder (`23.8 s -> 6.0 s`, `4.0×` speedup, 100% bit-exact).
+- **Volta `sm_70` CUDA/C++ Engine (`src/cpp/llama.patch`, `dit.h`, `audio-decoder.h`)**: Fixes the `sm_70` DiT FlashAttention crash, restores Volta FP16 Tensor Core GEMM paths, tunes CUDA kernels (gated to `sm_70`) for V100 HBM2 bandwidth, aligns `dit.h` q/k normalization to `x * rsqrt(sum(x^2) + 1e-6)`, and fixes a CUDA null-mask dereference in `fattn.cu` (`503f4dd`).
+- **LM & AudioDecoder Optimizations (`d97f66e`, Bit-Exact vs. `build-sm70`)**: Adds GPU Sparse Top-K Markov head correction (`markov_gpu.cu`), GPU `argmax`/`concat`, and AudioDecoder `Bias+Snake` / `Residual Add+Bias` graph fusions (100% bit-exact relative to the earlier V100 `build-sm70` build only).
+- **SheetSage2 V100 Patch (`patches/sheetsage2-v100.patch`)**: Volta FP16 auto-selection + CUDA Graph decoder (`23.8 s -> 6.0 s`, `4.0×` speedup, matching token output on tested 2m26s track).
 - **WebUI PWA (`src/web/`)**: Adds web app manifest, service worker, and icons.
 
 ### Speed Comparison & Mathematical Equivalence (V100 / PG500-216 `sm_70`, 30s FP16, `seed=42`, `--draft-text 7 --draft-music 7`)
 
 | Stage | Official Upstream (`54cc099`) | Earlier V100 (`build-sm70`) | Latest (`d97f66e`) | Generation Speed (Latest) | Speedup vs. Official | Mathematical Equivalence |
 | --- | --- | --- | --- | --- | --- | --- |
-| **LM** (187 Plan + 750 Music = 937 tok) | `9.911 s` (`95 tok/s`) | `4.068 s` (`230 tok/s`) | **`3.910 s`** | **`240 tok/s`** (Music: `~245 tok/s`) | **2.53×** (`-60.5%`) | vs. `build-sm70`: **100% bit-exact** (187/187 Plan, 750/750 Music) · vs. Official: Plan 187/187 & Metadata exact; Music diverges at frame `22` (FP16 Tensor Core rounding) |
-| **DiT** (`750` frames, 12 steps) | **Crashes** (`EXIT=134`, arch 700 error) | `0.796 s` (`37.7× RT`) | **`0.796 s`** | **`37.7× real-time`** (`942 frames/s`) | **Fixes `sm_70` crash** | vs. `build-sm70`: **100% bit-exact** (`max_abs = 0.0`) |
-| **AudioDecoder** (`48 kHz stereo 30s`) | `97.342 s` (`0.31× RT`) | `1.337 s` (`22.4× RT`) | **`1.284 s`** | **`23.4× real-time`** | **75.8×** (`-98.7%`) | vs. `build-sm70`: **100% bit-exact** (`max_abs = 0.0`) · vs. Official FP32: **`SNR 63.15 dB`**, **`cos = 0.99999976`** (`max_abs = 2.668e-03`) |
-| **Total (30 s song compute)** | **N/A** (`107.25 s+`, DiT crashes) | `6.201 s` (`4.8× RT`) | **`5.990 s`** | **`5.0× real-time`** | **>17.9×** (and actually runs on V100) | End-to-end 100% bit-exact vs. `build-sm70` |
+| **LM** (187 Plan + 750 Music = 937 tok) | `9.911 s` (`95 tok/s`) | `4.068 s` (`230 tok/s`) | **`3.910 s`** | **`240 tok/s`** (Music: `~245 tok/s`) | **2.53×** (`-60.5%`) | vs. `build-sm70` only: **100% bit-exact** (187/187 Plan, 750/750 Music) · vs. Official: Plan 187/187 & Metadata exact; Music diverges at frame `22` (FP16 Tensor Core rounding) |
+| **DiT** (`750` frames, 12 steps) | **Crashes** (`EXIT=134`, arch 700 error) | `0.796 s` (`37.7× RT`) | **`0.796 s`** | **`37.7× real-time`** (`942 frames/s`) | **Fixes `sm_70` crash** | vs. `build-sm70` only: **100% bit-exact** (`max_abs = 0.0`) · vs. Official (MLX/PyTorch): `dit.h` q/k norm aligned to `x * rsqrt(sum(x^2) + 1e-6)`; SNR vs. official reference pending V100 re-measurement |
+| **AudioDecoder** (`48 kHz stereo 30s`) | `97.342 s` (`0.31× RT`) | `1.337 s` (`22.4× RT`) | **`1.284 s`** | **`23.4× real-time`** | **75.8×** (`-98.7%`) | vs. `build-sm70` only: **100% bit-exact** (`max_abs = 0.0`) · vs. Official FP32: **`SNR 63.15 dB`**, **`cos = 0.99999976`** (`max_abs = 2.668e-03`) |
+| **Total (30 s song compute)** | **N/A** (`107.25 s+`, DiT crashes) | `6.201 s` (`4.8× RT`) | **`5.990 s`** | **`5.0× real-time`** | **>17.9×** (and actually runs on V100) | End-to-end 100% bit-exact vs. earlier V100 `build-sm70` only |
+
+*Note: "100% bit-exact" applies strictly to comparisons against the earlier V100 `build-sm70` build, not against official upstream FP32/BF16 outputs. For DiT, `dit.h` aligns q/k normalization to the same `x * rsqrt(sum(x^2) + 1e-6)` formula as the MLX/PyTorch reference implementations; DiT SNR against the official MLX/PyTorch reference has not yet been re-measured on V100 (only comparison against `build-sm70` is measured above).*
 
 ### Actual VRAM Usage (`acemusic serve`, FP16 Resident, `--draft-text 7 --draft-music 7`)
 
@@ -40,20 +42,27 @@ Drop-in FP16/FP32 GGUF weights + tokenizers/configs: **[higa2515/ACE-Music-V1-Fl
 | `acemusic-lm --vocab-only` | `308 MiB` |
 | **Total Resident VRAM** | **`15,744 MiB` (~15.4 GiB)** |
 
-*V100 32GB / PG500-216 runs fully resident with ~16 GiB headroom; on V100 16GB, pass `--staged` for full FP16 precision or `--bits 8`.*
+*V100 32GB / PG500-216 runs fully resident with ~16 GiB headroom; on V100 16GB, pass `--staged` for full FP16 precision or `--bits 8`. Note that `src/cpp/llama.patch` moves `LLM_TENSOR_LOOP` to `LLM_TENSOR_LAYER_OUTPUT`, keeping loop tensors such as `loop_initial [n_embd, n_ctx_train]` resident on the GPU (~96–192 MiB additional VRAM) to avoid per-token CPU-GPU synchronization.*
 
 ### Quick Start (`sm_70`)
 
 ```bash
 # 1. Build for Volta (sm_70)
-cmake -S src/cpp -B src/cpp/build-sm70 -DCMAKE_BUILD_TYPE=Release   -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_CUDA_FA_ALL_QUANTS=OFF
+cmake -S src/cpp -B src/cpp/build-sm70 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=70 \
+  -DGGML_CUDA_FA_ALL_QUANTS=OFF
 cmake --build src/cpp/build-sm70 -j$(nproc)
 
 # 2. Download pre-converted FP16/FP32 GGUF models
 hf download higa2515/ACE-Music-V1-Flash-v100-GGUF --local-dir ./models/ACE-Music-V1-Flash
 
 # 3. Serve
-ACEMUSIC_CPP_DIR=./src/cpp/build-sm70 ./target/release/acemusic serve   --backend cpp --lm-backend cpp --bits 16 --draft-text 7 --draft-music 7   --models ./models/ACE-Music-V1-Flash --out ./outputs --port 23765
+ACEMUSIC_CPP_DIR=./src/cpp/build-sm70 ./target/release/acemusic serve \
+  --backend cpp --lm-backend cpp --bits 16 \
+  --draft-text 7 --draft-music 7 \
+  --models ./models/ACE-Music-V1-Flash --out ./outputs --port 23765
 ```
 
 For full technical details, tensor conversion breakdown, SheetSage2 patch instructions, and troubleshooting, see **[V100.md](V100.md)**.

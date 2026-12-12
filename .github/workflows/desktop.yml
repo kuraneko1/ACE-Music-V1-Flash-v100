@@ -39,7 +39,7 @@ jobs:
     # runtime.rs. A uv.lock that this version reads as stale stops every installation.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Check uv.lock with the uv acemusic setup uses
         run: |
           version=$(sed -n 's/^const UV_VERSION: &str = "\(.*\)";$/\1/p' src/crates/acemusic/src/runtime.rs)
@@ -54,7 +54,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       has_work: ${{ steps.plan.outputs.has_work }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           # The planner reads Git trees. Only its script and tests need a working copy.
@@ -87,8 +87,8 @@ jobs:
       CARGO_INCREMENTAL: '0'
       TAURI_CLI_VERSION: '2.13.0'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
 
@@ -126,7 +126,7 @@ jobs:
       - name: Restore the matching standalone CLI
         if: matrix.needs_rust
         id: cached-cli
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: target/${{ env.PROFILE }}/acemusic${{ matrix.suffix }}
           key: ${{ steps.cli.outputs.key }}
@@ -170,7 +170,7 @@ jobs:
       - name: Restore the pinned desktop build tool
         id: tauri
         if: contains(matrix.tasks, 'package-desktop')
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           key: cargo-tauri-${{ matrix.target }}-${{ env.TAURI_CLI_VERSION }}
           path: ~/.cargo/bin/cargo-tauri${{ matrix.suffix }}
@@ -225,7 +225,7 @@ jobs:
         if: contains(matrix.tasks, 'package-cli')
         run: python src/tools/build_native_archive.py --binary "target/release/acemusic$SUFFIX"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: contains(matrix.tasks, 'package-cli')
         with:
           name: cli-${{ matrix.target }}
@@ -236,14 +236,14 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: contains(matrix.tasks, 'package-cli') && runner.os != 'Windows' && hashFiles('dist/*.sh') != ''
         with:
           name: cli-installer-${{ matrix.target }}
           path: dist/*.sh
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: contains(matrix.tasks, 'package-desktop')
         with:
           name: desktop-${{ matrix.target }}${{ matrix.offline && '-offline-webview' || '' }}
@@ -251,7 +251,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: contains(matrix.tasks, 'package-desktop') && contains(matrix.bundles, 'msi')
         with:
           name: desktop-msi-${{ matrix.target }}${{ matrix.offline && '-offline-webview' || '' }}
@@ -259,7 +259,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: contains(matrix.tasks, 'package-desktop') && contains(matrix.bundles, 'rpm')
         with:
           name: desktop-rpm-${{ matrix.target }}
@@ -267,7 +267,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: contains(matrix.tasks, 'package-desktop') && contains(matrix.bundles, 'appimage')
         with:
           name: desktop-appimage-${{ matrix.target }}
@@ -292,13 +292,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /src/tools/install.sh
             /src/tools/install.ps1
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v6
         with:
           path: packages
           merge-multiple: true
