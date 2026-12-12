@@ -1,6 +1,9 @@
-"""Opt-in Mac model acceptance; writes evidence and reaps only its own service.
+"""Opt-in model acceptance; writes evidence and reaps only its own service.
 
 ACEMUSIC_PYTHON=/path/to/inference/python python src/tests/cli/real_service.py
+
+Set ACEMUSIC_TEST_CPP=1 for the serial FP16 C++ backend with its drafter.
+ACEMUSIC_TEST_MODELS and ACEMUSIC_TEST_PORT override the model directory and port.
 """
 
 import json
@@ -15,7 +18,9 @@ REPO = Path(__file__).resolve().parents[3]
 OUT = Path(os.environ.get("ACEMUSIC_TEST_OUT", REPO / "outputs/rust-production-validation/real-service"))
 OUT.mkdir(parents=True, exist_ok=True)
 BINARY = Path(os.environ.get("ACEMUSIC_TEST_BINARY", REPO / "target/debug/acemusic"))
-PORT = 8778
+CPP = os.environ.get("ACEMUSIC_TEST_CPP") == "1"
+MODELS = Path(os.environ.get("ACEMUSIC_TEST_MODELS", REPO / "models"))
+PORT = int(os.environ.get("ACEMUSIC_TEST_PORT", 8778))
 HOST = f"http://127.0.0.1:{PORT}"
 ENV = dict(
     os.environ,
@@ -50,6 +55,21 @@ def wait(predicate, seconds=180):
     raise AssertionError("Timed out; see service.log")
 
 
+def wait_for_audio(key):
+    # A long ABC score can fill multiple pages before the first audio event.
+    cursor = 0
+
+    def has_audio():
+        nonlocal cursor
+        for event in http(f"/api/sessions/{key}/events?since={cursor}")["events"]:
+            cursor = event["seq"]
+            if event["event"] == "audio":
+                return True
+        return False
+
+    wait(has_audio)
+
+
 def call(label, args, expected=0):
     started = time.monotonic()
     process = subprocess.run([str(BINARY), *map(str, args)], env=ENV, capture_output=True, timeout=180)
@@ -75,7 +95,12 @@ service = subprocess.Popen(
         "--out",
         str(OUT / "service"),
         "--models",
-        str(REPO / "models"),
+        str(MODELS),
+        *(
+            ["--backend", "cpp", "--lm-backend", "cpp", "--bits", "16", "--draft-text", "7", "--draft-music", "7"]
+            if CPP
+            else []
+        ),
         "--port",
         str(PORT),
     ],
@@ -145,11 +170,21 @@ try:
         ),
     )
     ids = batch["batch"]
-    wait(lambda: len(http("/api/info")["running"]) == 2)
-    wait(lambda: any(e["event"] == "audio" for e in http(f"/api/sessions/{ids[0]}/events")["events"]))
-    paused = call("Pause one of two concurrent songs", ["pause", ids[0], "--json"])
+    if CPP:
+        # The C++ language model advertises one slot. The other song must wait
+        # until the first is paused and then claim the released slot.
+        assert info["lm_backend"] == info["audio_backend"] == "cpp"
+        wait(lambda: http("/api/info")["running"] == [ids[0]])
+        assert http(f"/api/sessions/{ids[1]}")["status"] == "queued"
+    else:
+        wait(lambda: len(http("/api/info")["running"]) == 2)
+    wait_for_audio(ids[0])
+    paused = call("Pause the first song", ["pause", ids[0], "--json"])
     assert paused["status"] == "paused"
-    assert http(f"/api/sessions/{ids[1]}")["status"] == "running"
+    if CPP:
+        wait(lambda: http("/api/info")["running"] == [ids[1]])
+    else:
+        assert http(f"/api/sessions/{ids[1]}")["status"] == "running"
     wait(lambda: http(f"/api/sessions/{ids[1]}")["status"] == "complete")
     resumed = call("Resume checkpoint", ["resume", ids[0], "-o", OUT / "resumed.flac", "--json"])
     assert resumed["seconds"] > 30
@@ -180,7 +215,7 @@ try:
     )
     assert not http("/api/info")["busy"]
     print(
-        "All real generation, concurrency, pause/resume and audio checks passed.",
+        "All real generation, scheduling, pause/resume and audio checks passed.",
         flush=True,
     )
 finally:
