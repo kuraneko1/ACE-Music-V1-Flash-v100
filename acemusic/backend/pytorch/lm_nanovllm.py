@@ -75,7 +75,8 @@ if triton is not None:
         address = tl.where(apply, row, 0)
         value = tl.load(logits_ptr + address, mask=apply, other=0.0)
         factor = tl.load(table_ptr + count, mask=apply, other=1.0)
-        tl.store(logits_ptr + address, tl.where(value < 0, value * factor, value / factor), mask=apply)
+        # Triton's approximate division can move a positive logit by one ULP.
+        tl.store(logits_ptr + address, tl.where(value < 0, value * factor, tl.div_rn(value, factor)), mask=apply)
 
 
 log = get_logger("lm/nanovllm")
