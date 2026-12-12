@@ -13,6 +13,7 @@ import json
 import io
 import wave
 import os
+import platform
 from pathlib import Path
 import signal
 import socket
@@ -189,7 +190,10 @@ class ServicePair(unittest.TestCase):
     def same(self, first, second, label=None):
         """Compare one value from each service at the same point, against the recorded reference."""
         reply = to_json(self.normalize(1, second))
-        self.assertEqual(self.reference[self.comparisons]["value"], reply, label)
+        expected = self.reference[self.comparisons]
+        # Encoded output is platform dependent. Keep an exact hash on each platform.
+        key = "linux_x86_64" if sys.platform == "linux" and platform.machine() == "x86_64" else "value"
+        self.assertEqual(expected.get(key, expected["value"]), reply, label)
         self.comparisons += 1
 
     def create(self, caption="test", **options):

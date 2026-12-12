@@ -309,6 +309,7 @@ if triton is not None:
         CHUNK: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        VOLTA: tl.constexpr,
     ):
         """``[M, K] · Wᵀ`` with both operands int8: the W8A8 deployment format.
 
@@ -326,7 +327,13 @@ if triton is not None:
             cols = start + tl.arange(0, CHUNK)
             a = tl.load(x_ptr + offs_m[:, None] * K + cols[None, :], mask=offs_m[:, None] < M, other=0)
             w = tl.load(w_ptr + offs_n[:, None] * K + cols[None, :], mask=offs_n[:, None] < N, other=0)
-            acc += tl.dot(a, tl.trans(w), out_dtype=tl.int32)
+            if VOLTA:
+                # sm_70 has no INT8 MMA. FP16 represents every int8 exactly and a
+                # chunk of at most 1024 products fits in FP32's 24-bit significand.
+                partial = tl.dot(a.to(tl.float16), tl.trans(w).to(tl.float16), out_dtype=tl.float32)
+                acc += partial.to(tl.int32)
+            else:
+                acc += tl.dot(a, tl.trans(w), out_dtype=tl.int32)
         xs = tl.load(xs_ptr + offs_m, mask=offs_m < M, other=0.0).to(tl.float32)
         ws = tl.load(s_ptr + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
         out = acc.to(tl.float32) * xs[:, None] * ws[None, :]
@@ -726,7 +733,8 @@ class Int8A8Linear(_PackedLinear):
 
     def kernel_gemm(self, x, out, rows):
         q, xs = quantize_rows(x, self.input_scale)
-        chunk = min(GEMM_CHUNK, self.in_features)
+        volta = torch.version.cuda is not None and torch.cuda.get_device_capability(x.device) == (7, 0)
+        chunk = min(GEMM_CHUNK, self.in_features, 1024) if volta else min(GEMM_CHUNK, self.in_features)
         block_m, block_n = gemm_tiles(rows)
         _gemm_int8_a8[(triton.cdiv(rows, block_m), triton.cdiv(self.out_features, block_n))](
             q,
@@ -740,6 +748,7 @@ class Int8A8Linear(_PackedLinear):
             CHUNK=chunk,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
+            VOLTA=volta,
             num_warps=4,
             num_stages=1,
         )

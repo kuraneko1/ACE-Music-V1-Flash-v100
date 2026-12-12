@@ -15,10 +15,12 @@
 #include <map>
 
 // Time one chunk operator by operator.
-static void profile_chunk(AudioDecoder * m, const float * latent, int frames) {
+static bool profile_chunk(AudioDecoder * m, const float * latent, int frames) {
     std::vector<float> pcm((size_t) frames * m->samples_per_latent * 2);
     audio_decoder_chunk(m, latent, frames, pcm.data());  // builds the graph and warms the kernels
-    profile_graph(m->sched, m->graph, 40);
+    // Scratch buffers can alias inputs after the warmup graph finishes.
+    ggml_backend_tensor_set(m->input, latent, 0, ggml_nbytes(m->input));
+    return profile_graph(m->sched, m->graph, 40);
 }
 
 int main(int argc, char ** argv) {
@@ -65,9 +67,9 @@ int main(int argc, char ** argv) {
     const int          frames = (int) latent.shape[0];
     std::vector<float> pcm;
     if (profile) {
-        profile_chunk(&decoder, latent.data.data(), frames < decoder.chunk ? frames : decoder.chunk);
+        const bool ok = profile_chunk(&decoder, latent.data.data(), frames < decoder.chunk ? frames : decoder.chunk);
         audio_decoder_free(&decoder);
-        return 0;
+        return ok ? 0 : 1;
     }
     for (int run = 0; run < repeat; run++) {
         decoder.seconds_graph = decoder.seconds_istft = 0.0;

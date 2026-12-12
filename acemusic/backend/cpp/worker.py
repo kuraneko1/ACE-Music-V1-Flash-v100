@@ -102,7 +102,10 @@ def serve(args):
                 if args.expected_refiner and program.ready[-1] != args.expected_refiner:
                     raise RuntimeError("The C++ audio binary needs an update for this refiner DiT")
             with model_load("Audio text tokenizer", args.lm):
-                vocab = Program([LM_PROGRAM, "--model", args.lm, "--vocab-only"])
+                vocab = Program(
+                    [LM_PROGRAM, "--model", args.lm, "--vocab-only", "--gpu-layers", "0"],
+                    env={"CUDA_VISIBLE_DEVICES": ""},
+                )
                 workers.callback(vocab.close)
                 tokenizer = Tokenizer(vocab)
         audio = Audio(program, tokenizer, folder)

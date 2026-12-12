@@ -1,3 +1,27 @@
+# Tesla V100 (`sm_70`)
+
+Tesla V100 用のビルドと起動方法です。メモリ容量別の設定と実測値は [V100 ガイド](../../../V100.md) を参照してください。
+
+```bash
+# 1. Build for Volta (sm_70)
+cargo build --release --locked
+cmake -S src/cpp -B src/cpp/build-sm70 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=70 \
+  -DGGML_CUDA_FA_ALL_QUANTS=OFF
+cmake --build src/cpp/build-sm70 -j$(nproc)
+
+# 2. Download pre-converted FP16/FP32 GGUF models
+hf download higa2515/ACE-Music-V1-Flash-v100-GGUF --local-dir ./models/ACE-Music-V1-Flash
+
+# 3. Serve
+ACEMUSIC_CPP_DIR=./src/cpp/build-sm70 ./target/release/acemusic serve \
+  --backend cpp --lm-backend cpp --bits 16 \
+  --draft-text 7 --draft-music 7 \
+  --models ./models/ACE-Music-V1-Flash --out ./outputs --port 23765
+```
+
 <p align="center"><img src="../../images/flash-logo.jpg" alt="ACE Music v1 Flash" width="160"></p>
 <h1 align="center">ACE Music V1 Flash</h1>
 <h3 align="center">Loop Is All You Need for SOTA Music Generation</h3>

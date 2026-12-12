@@ -47,6 +47,7 @@ int main(int argc, char ** argv) {
     auto started = clock::now();
     Dit  dit;
     dit_load(&dit, option["model"].c_str());
+    dit.profile = profile;
     fprintf(stderr, "[DiT] loaded in %.2f s\n", since(started));
 
     DitRequest request;
@@ -101,7 +102,11 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "[DiT] %lld frames, %d evaluations: conditions %.3f s, solver %.3f s (%.3f s per evaluation)\n",
             (long long) frames, dit.evaluations, condition_seconds, seconds, dit.seconds_backbone / dit.evaluations);
     if (profile) {
-        profile_graph(dit.sched, dit.graph, 40);
+        dit_set_inputs(&dit);
+        if (!profile_graph(dit.sched, dit.graph, 40)) {
+            dit_free(&dit);
+            return 1;
+        }
     }
     dit_free(&dit);
     return 0;

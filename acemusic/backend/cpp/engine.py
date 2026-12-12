@@ -60,14 +60,18 @@ def library_path():
 class Program:
     """A resident program answering line commands; its diagnostics go to this worker's stderr."""
 
-    def __init__(self, command, *, cwd=None):
+    def __init__(self, command, *, cwd=None, env=None):
         executable = program_directory(command[0]) / command[0]
+        process_env = library_path()
+        if env:
+            process_env = dict(os.environ if process_env is None else process_env)
+            process_env.update(env)
         self.process = subprocess.Popen(
             [str(executable), *(str(word) for word in command[1:])],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             cwd=cwd,
-            env=library_path(),
+            env=process_env,
             creationflags=NO_WINDOW,
         )
         # Windows keeps a file open while any process holds it. The program inherits this

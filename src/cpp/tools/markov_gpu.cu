@@ -1,3 +1,4 @@
+#include "markov-round.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cfloat>
@@ -7,8 +8,8 @@
 
 namespace {
 
-constexpr int MARKOV_MAX_CAND = 1024;
-constexpr int MARKOV_HIST_BINS = 64;
+constexpr int MARKOV_MAX_CAND = 2048;
+constexpr int MARKOV_HIST_BINS = 256;
 
 struct MarkovCandHeader {
     int   count;
@@ -17,22 +18,25 @@ struct MarkovCandHeader {
 };
 
 struct MarkovGpuState {
-    int               device       = 0;
-    int               count        = 0;
-    int               rank         = 0;
-    int               max_pos      = 0;
-    cudaStream_t      stream       = nullptr;
-    half *            d_w2         = nullptr;
-    float *           d_logits_all = nullptr; // [max_pos, count]
-    float *           d_out        = nullptr; // [count]
-    float *           d_change     = nullptr; // [rank]
-    int *             d_max_bits   = nullptr; // [1] ordered float bits for global max
-    int *             d_hist       = nullptr; // [MARKOV_HIST_BINS]
-    MarkovCandHeader *d_cand       = nullptr;
-    float *           h_logits_all = nullptr; // pinned [max_pos, count]
-    float *           h_out        = nullptr; // pinned [count]
-    float *           h_change     = nullptr; // pinned [rank]
-    MarkovCandHeader *h_cand       = nullptr; // pinned candidate output
+    int               device        = 0;
+    int               count         = 0;
+    int               rank          = 0;
+    int               max_pos       = 0;
+    int               ctrl_idx      = 0;
+    cudaStream_t      stream        = nullptr;
+    half *            d_w1          = nullptr;
+    MarkovDraw *      d_draws       = nullptr;
+    half *            d_w2          = nullptr;
+    float *           d_logits_all  = nullptr; // [max_pos, count]
+    float *           d_out         = nullptr; // [count]
+    float *           d_change      = nullptr; // [rank]
+    int *             d_max_bits[2] = { nullptr, nullptr }; // double-buffered global max
+    int *             d_hist[2]     = { nullptr, nullptr }; // double-buffered [MARKOV_HIST_BINS]
+    MarkovCandHeader *d_cand[2]     = { nullptr, nullptr }; // double-buffered candidate output
+    float *           h_logits_all  = nullptr; // pinned write-combined [max_pos, count]
+    float *           h_out         = nullptr; // pinned [count]
+    float *           h_change      = nullptr; // pinned write-combined [rank]
+    MarkovCandHeader *h_cand        = nullptr; // pinned candidate output
 };
 
 static MarkovGpuState g_mg;
@@ -53,14 +57,27 @@ __global__ void markov_correct_f16_max_kernel(
         const float * __restrict__ change,
         float *       __restrict__ logits_out,
         int *         __restrict__ d_max_bits,
+        int *         __restrict__ d_next_max_bits,
+        int *         __restrict__ d_next_hist,
+        int *         __restrict__ d_next_cand_count,
         const int count,
         const int rank8) {
+    if (blockIdx.x == 0 && d_next_max_bits) {
+        const int tid = threadIdx.y * 32 + threadIdx.x;
+        if (tid == 0) {
+            *d_next_max_bits   = float_to_ordered_int(-FLT_MAX);
+            *d_next_cand_count = 0;
+        }
+        for (int i = tid; i < MARKOV_HIST_BINS; i += rows_per_block * 32) {
+            d_next_hist[i] = 0;
+        }
+    }
     const int  row   = blockIdx.x * rows_per_block + threadIdx.y;
     const int  lane  = threadIdx.x;
     const bool valid = (row < count);
 
     float sum = 0.0f;
-    if (valid) {
+    if (valid && change) {
         const uint4 *  __restrict__ w2_row8 = reinterpret_cast<const uint4 *>(w2 + (size_t) row * (rank8 << 3));
         const float4 * __restrict__ ch4     = reinterpret_cast<const float4 *>(change);
 
@@ -105,9 +122,7 @@ __global__ void markov_correct_f16_max_kernel(
                 }
             }
             const int bits = float_to_ordered_int(bmax);
-            if (bits > *d_max_bits) {
-                atomicMax(d_max_bits, bits);
-            }
+            atomicMax(d_max_bits, bits);
         }
     }
 }
@@ -128,9 +143,17 @@ __global__ void markov_hist_kernel(
     const int stride = gridDim.x * blockDim.x;
     for (int i = idx0; i < count; i += stride) {
         const float diff = gmax - logits_out[i];
-        int bin = (int) (diff * 4.0f);
-        if (bin < 0) bin = 0;
-        if (bin >= MARKOV_HIST_BINS) bin = MARKOV_HIST_BINS - 1;
+        int bin;
+        if (diff < 16.0f) {
+            bin = (int) (diff * 10.0f);
+            if (bin < 0) bin = 0;
+            if (bin > 159) bin = 159;
+        } else if (diff < 64.0f) {
+            bin = 160 + (int) ((diff - 16.0f) * 2.0f);
+        } else {
+            // Masked logits may be -infinity. Never convert an infinite gap to int.
+            bin = MARKOV_HIST_BINS - 1;
+        }
         atomicAdd(&s_hist[bin], 1);
     }
     __syncthreads();
@@ -150,6 +173,7 @@ __global__ void markov_collect_kernel(
         const int count,
         const int k_fetch) {
     __shared__ float s_thresh;
+    __shared__ int   s_abort;
     if (threadIdx.x == 0) {
         const float gmax = ordered_int_to_float(*d_max_bits);
         int acc = 0;
@@ -161,9 +185,23 @@ __global__ void markov_collect_kernel(
                 break;
             }
         }
-        s_thresh = (b_star == MARKOV_HIST_BINS - 1) ? -FLT_MAX : (gmax - (float) (b_star + 1) * 0.25f - 1e-5f);
+        if (acc > MARKOV_MAX_CAND || b_star == MARKOV_HIST_BINS - 1) {
+            s_abort = 1;
+            if (blockIdx.x == 0) {
+                d_cand->count = (acc > MARKOV_MAX_CAND) ? acc : (MARKOV_MAX_CAND + 1);
+            }
+        } else {
+            s_abort = 0;
+            const float upper = (b_star < 160)
+                ? (float) (b_star + 1) * 0.1f
+                : 16.0f + (float) (b_star - 159) * 0.5f;
+            s_thresh = gmax - upper - 1e-5f;
+        }
     }
     __syncthreads();
+    if (s_abort) {
+        return;
+    }
 
     const float thresh = s_thresh;
     const int idx0 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -181,24 +219,27 @@ __global__ void markov_collect_kernel(
 }
 
 __global__ void markov_reset_ctrl_kernel(int * d_max_bits, int * d_hist, int * d_cand_count) {
-    const int i = threadIdx.x;
-    if (i == 0) {
+    if (threadIdx.x == 0) {
         *d_max_bits   = float_to_ordered_int(-FLT_MAX);
         *d_cand_count = 0;
     }
-    if (i < MARKOV_HIST_BINS) {
+    for (int i = threadIdx.x; i < MARKOV_HIST_BINS; i += blockDim.x) {
         d_hist[i] = 0;
     }
 }
 
 static void markov_gpu_free() {
+    if (g_mg.d_w1)         cudaFree(g_mg.d_w1);
+    if (g_mg.d_draws)      cudaFree(g_mg.d_draws);
     if (g_mg.d_w2)         cudaFree(g_mg.d_w2);
     if (g_mg.d_logits_all) cudaFree(g_mg.d_logits_all);
     if (g_mg.d_out)        cudaFree(g_mg.d_out);
     if (g_mg.d_change)     cudaFree(g_mg.d_change);
-    if (g_mg.d_max_bits)   cudaFree(g_mg.d_max_bits);
-    if (g_mg.d_hist)       cudaFree(g_mg.d_hist);
-    if (g_mg.d_cand)       cudaFree(g_mg.d_cand);
+    for (int i = 0; i < 2; ++i) {
+        if (g_mg.d_max_bits[i]) cudaFree(g_mg.d_max_bits[i]);
+        if (g_mg.d_hist[i])     cudaFree(g_mg.d_hist[i]);
+        if (g_mg.d_cand[i])     cudaFree(g_mg.d_cand[i]);
+    }
     if (g_mg.h_logits_all) cudaFreeHost(g_mg.h_logits_all);
     if (g_mg.h_out)        cudaFreeHost(g_mg.h_out);
     if (g_mg.h_change)     cudaFreeHost(g_mg.h_change);
@@ -249,17 +290,24 @@ extern "C" int markov_gpu_init(int device_id, const uint16_t * h_w2_fp16, int co
         !check_cuda(cudaMalloc(&g_mg.d_logits_all, all_bytes), "init cudaMalloc d_logits_all") ||
         !check_cuda(cudaMalloc(&g_mg.d_out, row_bytes), "init cudaMalloc d_out") ||
         !check_cuda(cudaMalloc(&g_mg.d_change, ch_bytes), "init cudaMalloc d_change") ||
-        !check_cuda(cudaMalloc(&g_mg.d_max_bits, sizeof(int)), "init cudaMalloc d_max_bits") ||
-        !check_cuda(cudaMalloc(&g_mg.d_hist, MARKOV_HIST_BINS * sizeof(int)), "init cudaMalloc d_hist") ||
-        !check_cuda(cudaMalloc(&g_mg.d_cand, sizeof(MarkovCandHeader)), "init cudaMalloc d_cand") ||
-        !check_cuda(cudaHostAlloc(&g_mg.h_logits_all, all_bytes, cudaHostAllocDefault), "init cudaHostAlloc h_logits_all") ||
+        !check_cuda(cudaMalloc(&g_mg.d_max_bits[0], sizeof(int)), "init cudaMalloc d_max_bits[0]") ||
+        !check_cuda(cudaMalloc(&g_mg.d_max_bits[1], sizeof(int)), "init cudaMalloc d_max_bits[1]") ||
+        !check_cuda(cudaMalloc(&g_mg.d_hist[0], MARKOV_HIST_BINS * sizeof(int)), "init cudaMalloc d_hist[0]") ||
+        !check_cuda(cudaMalloc(&g_mg.d_hist[1], MARKOV_HIST_BINS * sizeof(int)), "init cudaMalloc d_hist[1]") ||
+        !check_cuda(cudaMalloc(&g_mg.d_cand[0], sizeof(MarkovCandHeader)), "init cudaMalloc d_cand[0]") ||
+        !check_cuda(cudaMalloc(&g_mg.d_cand[1], sizeof(MarkovCandHeader)), "init cudaMalloc d_cand[1]") ||
+        !check_cuda(cudaHostAlloc(&g_mg.h_logits_all, all_bytes, cudaHostAllocWriteCombined), "init cudaHostAlloc h_logits_all") ||
         !check_cuda(cudaHostAlloc(&g_mg.h_out, row_bytes, cudaHostAllocDefault), "init cudaHostAlloc h_out") ||
-        !check_cuda(cudaHostAlloc(&g_mg.h_change, ch_bytes, cudaHostAllocDefault), "init cudaHostAlloc h_change") ||
+        !check_cuda(cudaHostAlloc(&g_mg.h_change, ch_bytes, cudaHostAllocWriteCombined), "init cudaHostAlloc h_change") ||
         !check_cuda(cudaHostAlloc(&g_mg.h_cand, sizeof(MarkovCandHeader), cudaHostAllocDefault), "init cudaHostAlloc h_cand")) {
         markov_gpu_free();
         return 0;
     }
-    if (!check_cuda(cudaMemcpyAsync(g_mg.d_w2, h_w2_fp16, w2_bytes, cudaMemcpyHostToDevice, g_mg.stream), "init cudaMemcpyAsync d_w2") ||
+    g_mg.ctrl_idx = 0;
+    markov_reset_ctrl_kernel<<<1, MARKOV_HIST_BINS, 0, g_mg.stream>>>(g_mg.d_max_bits[0], g_mg.d_hist[0], &g_mg.d_cand[0]->count);
+    markov_reset_ctrl_kernel<<<1, MARKOV_HIST_BINS, 0, g_mg.stream>>>(g_mg.d_max_bits[1], g_mg.d_hist[1], &g_mg.d_cand[1]->count);
+    if (!check_cuda(cudaGetLastError(), "init reset_ctrl launch") ||
+        !check_cuda(cudaMemcpyAsync(g_mg.d_w2, h_w2_fp16, w2_bytes, cudaMemcpyHostToDevice, g_mg.stream), "init cudaMemcpyAsync d_w2") ||
         !check_cuda(cudaStreamSynchronize(g_mg.stream), "init cudaStreamSynchronize")) {
         markov_gpu_free();
         return 0;
@@ -315,7 +363,7 @@ extern "C" const float * markov_gpu_correct_pos(int pos, const float * change) {
     const dim3 block(32, rows_per_block, 1);
     markov_correct_f16_max_kernel<rows_per_block><<<grid, block, 0, g_mg.stream>>>(
         g_mg.d_w2, g_mg.d_logits_all + (size_t) pos * g_mg.count, g_mg.d_change, g_mg.d_out,
-        nullptr, g_mg.count, g_mg.rank >> 3);
+        nullptr, nullptr, nullptr, nullptr, g_mg.count, g_mg.rank >> 3);
     if (!check_cuda(cudaGetLastError(), "correct_pos kernel launch") ||
         !check_cuda(cudaMemcpyAsync(g_mg.h_out, g_mg.d_out, (size_t) g_mg.count * sizeof(float),
                                     cudaMemcpyDeviceToHost, g_mg.stream),
@@ -327,11 +375,27 @@ extern "C" const float * markov_gpu_correct_pos(int pos, const float * change) {
     return g_mg.h_out;
 }
 
+// A correction also clears the next position's histogram and counters. Both the
+// host-driven fallback and the device loop must advance the same pair of buffers.
+static MarkovCandHeader * collect_candidates(const float * row, const float * change, int k_fetch) {
+    auto & m = g_mg;
+    const int cur = m.ctrl_idx;
+    const int nxt = cur ^ 1;
+    m.ctrl_idx = nxt;
+    markov_correct_f16_max_kernel<4><<<(m.count + 3) / 4, dim3(32, 4), 0, m.stream>>>(
+        m.d_w2, row, change, m.d_out, m.d_max_bits[cur], m.d_max_bits[nxt],
+        m.d_hist[nxt], &m.d_cand[nxt]->count, m.count, m.rank / 8);
+    markov_hist_kernel<<<64, 256, 0, m.stream>>>(m.d_out, m.d_max_bits[cur], m.d_hist[cur], m.count);
+    markov_collect_kernel<<<64, 256, 0, m.stream>>>(m.d_out, m.d_max_bits[cur], m.d_hist[cur],
+                                                   m.d_cand[cur], m.count, k_fetch);
+    return m.d_cand[cur];
+}
+
 // Returns number of sparse candidates in (*out_vals, *out_ids) if <= MARKOV_MAX_CAND (guaranteed >= k_fetch),
 // -1 if fallback to full d_out (already copied into *out_full) is needed,
 // 0 on non-fatal invalid arguments (CPU fallback), or -2 on fatal CUDA error (GPU state freed).
 extern "C" int markov_gpu_correct_topk_pos(
-        int pos, const float * change, int k_fetch,
+        int pos, const float * device_logits, const float * change, int k_fetch,
         const float ** out_vals, const int ** out_ids, const float ** out_full) {
     if (out_vals) *out_vals = nullptr;
     if (out_ids)  *out_ids  = nullptr;
@@ -351,36 +415,10 @@ extern "C" int markov_gpu_correct_topk_pos(
         markov_gpu_free();
         return -2;
     }
-    markov_reset_ctrl_kernel<<<1, 64, 0, g_mg.stream>>>(g_mg.d_max_bits, g_mg.d_hist, &g_mg.d_cand->count);
-    if (!check_cuda(cudaGetLastError(), "correct_topk reset_ctrl launch")) {
-        markov_gpu_free();
-        return -2;
-    }
-
-    constexpr int rows_per_block = 4;
-    const dim3 grid((unsigned) ((g_mg.count + rows_per_block - 1) / rows_per_block), 1, 1);
-    const dim3 block(32, rows_per_block, 1);
-    markov_correct_f16_max_kernel<rows_per_block><<<grid, block, 0, g_mg.stream>>>(
-        g_mg.d_w2, g_mg.d_logits_all + (size_t) pos * g_mg.count, g_mg.d_change, g_mg.d_out,
-        g_mg.d_max_bits, g_mg.count, g_mg.rank >> 3);
-    if (!check_cuda(cudaGetLastError(), "correct_topk correct_f16_max launch")) {
-        markov_gpu_free();
-        return -2;
-    }
-
-    markov_hist_kernel<<<64, 256, 0, g_mg.stream>>>(g_mg.d_out, g_mg.d_max_bits, g_mg.d_hist, g_mg.count);
-    if (!check_cuda(cudaGetLastError(), "correct_topk hist launch")) {
-        markov_gpu_free();
-        return -2;
-    }
-    markov_collect_kernel<<<64, 256, 0, g_mg.stream>>>(
-        g_mg.d_out, g_mg.d_max_bits, g_mg.d_hist, g_mg.d_cand, g_mg.count, k_fetch);
-    if (!check_cuda(cudaGetLastError(), "correct_topk collect launch")) {
-        markov_gpu_free();
-        return -2;
-    }
-
-    if (!check_cuda(cudaMemcpyAsync(g_mg.h_cand, g_mg.d_cand, sizeof(MarkovCandHeader),
+    const float * row = device_logits ? device_logits : g_mg.d_logits_all + (size_t) pos * g_mg.count;
+    const auto * candidates = collect_candidates(row, g_mg.d_change, k_fetch);
+    if (!check_cuda(cudaGetLastError(), "correct_topk kernels") ||
+        !check_cuda(cudaMemcpyAsync(g_mg.h_cand, candidates, sizeof(MarkovCandHeader),
                                     cudaMemcpyDeviceToHost, g_mg.stream),
                     "correct_topk cudaMemcpyAsync cand") ||
         !check_cuda(cudaStreamSynchronize(g_mg.stream), "correct_topk cudaStreamSynchronize cand")) {
@@ -404,4 +442,133 @@ extern "C" int markov_gpu_correct_topk_pos(
     }
     *out_full = g_mg.h_out;
     return -1;
+}
+
+// Each position consumes the preceding draw on the same stream. A zero-sized
+// result signals a host retry of the entire round with the original random points.
+__global__ void markov_delta(const MarkovRound params, int pos, const MarkovDraw * draws,
+                             const half * w1, int count, float * delta) {
+    const int a = pos ? draws[pos - 1].token - params.first : -1;
+    const int b = pos ? params.greedy[pos - 1] - params.first : -1;
+    const int i = threadIdx.x;
+    delta[i] = a >= 0 && a < count && b >= 0 && b < count
+        ? __half2float(w1[a * 256 + i]) - __half2float(w1[b * 256 + i]) : 0.0f;
+}
+
+__global__ void markov_draw_kernel(const MarkovRound params, int pos, const float * raw, int count,
+                                   const MarkovCandHeader * candidates, MarkovDraw * draws) {
+    constexpr int capacity = 512;
+    const int t = threadIdx.x;
+    const int n = candidates->count;
+    MarkovDraw & result = draws[pos];
+    if (n < params.top_k + params.window || n + params.stop_count > capacity ||
+        (pos && (!draws[pos - 1].size || draws[pos - 1].token < params.first ||
+                 draws[pos - 1].token >= params.first + count))) {
+        if (!t) result.size = result.token = 0;
+        return;
+    }
+
+    __shared__ float values[capacity];
+    __shared__ int ids[capacity];
+    __shared__ double weights[markov_top_k];
+    __shared__ float sorted[markov_top_k + 1];
+    __shared__ int sorted_ids[markov_top_k];
+    const int total = n + params.stop_count;
+    if (t < total) {
+        const int id = t < n ? params.first + candidates->ids[t] : params.stops[t - n];
+        float value = t < n ? candidates->vals[t] : raw[id];
+        int freq = 0;
+        const int end = params.history_size + pos;
+        for (int i = max(0, end - params.window); i < end; ++i) {
+            const int recent = i < params.history_size ? params.history[i] : draws[i - params.history_size].token;
+            freq += recent == id;
+        }
+        if (freq) {
+            const double factor = pow(params.penalty, (double) freq);
+            value = (float) (value < 0 ? value * factor : value / factor);
+        }
+        values[t] = value;
+        ids[t] = id;
+    }
+    // A NaN would give multiple candidates the same rank and leave holes in sorted[].
+    if (__syncthreads_or(t < total && isnan(values[t]))) {
+        if (!t) result.size = result.token = 0;
+        return;
+    }
+    if (t < total) {
+        // Sparse correction orders ties by increasing ID. Uncorrected rows use
+        // the dense sampler's descending order. Retry a tied cutoff on host.
+        const bool sparse = pos && draws[pos - 1].token != params.greedy[pos - 1];
+        const float value = values[t];
+        const int id = ids[t];
+        int rank = 0;
+        for (int i = 0; i < total; ++i) {
+            const bool wins_tie = sparse ? ids[i] < id : ids[i] > id;
+            rank += values[i] > value || (values[i] == value && wins_tie);
+        }
+        if (rank <= params.top_k) sorted[rank] = value;
+        if (rank < params.top_k) sorted_ids[rank] = id;
+    }
+    __syncthreads();
+    if (t < params.top_k) weights[t] = exp(((double) sorted[t] - sorted[0]) / params.temperature);
+    __syncthreads();
+    if (t != 0) return;
+    result.size = result.token = 0;
+    if ((total > params.top_k && sorted[params.top_k - 1] == sorted[params.top_k]) ||
+        !isfinite(sorted[0])) return;
+    double sum = 0.0;
+    for (int i = 0; i < params.top_k; ++i) sum += weights[i];
+    double kept = 0.0;
+    int size = 0;
+    while (size < params.top_k && kept < params.top_p * sum) kept += weights[size++];
+    if (!size || !isfinite(kept)) return;
+    double point = params.points[pos];
+    int token = sorted_ids[size - 1];
+    for (int i = 0; i < size; ++i) {
+        result.ids[i] = sorted_ids[i];
+        result.probabilities[i] = weights[i] / kept;
+        if (point >= 0 && (point -= result.probabilities[i]) < 0) token = sorted_ids[i];
+    }
+    result.size = size;
+    result.token = token;
+}
+
+extern "C" int markov_gpu_draw(const MarkovRound & round, int positions, const float * logits,
+                               int stride, const uint16_t * w1, MarkovDraw * draws) {
+    auto & m = g_mg;
+    if (!m.d_w2 || m.rank != 256 || !logits || !w1 || !draws ||
+        positions <= 0 || positions > markov_positions ||
+        round.top_k <= 0 || round.top_k > markov_top_k ||
+        round.window < 0 || round.window > markov_window ||
+        round.history_size < 0 || round.history_size > round.window ||
+        round.first < 0 || round.first > stride - m.count ||
+        round.stop_count < 0 || round.stop_count > markov_stops) return 0;
+    auto fail = []() {
+        markov_gpu_free();
+        return -1;
+    };
+    if (!check_cuda(cudaSetDevice(m.device), "draw cudaSetDevice")) return fail();
+    if (!m.d_w1) {
+        const size_t bytes = (size_t) m.count * m.rank * sizeof(half);
+        if (!check_cuda(cudaMalloc(&m.d_w1, bytes), "draw w1") ||
+            !check_cuda(cudaMalloc(&m.d_draws, markov_positions * sizeof(MarkovDraw)), "draw outputs") ||
+            !check_cuda(cudaMemcpyAsync(m.d_w1, w1, bytes, cudaMemcpyHostToDevice, m.stream), "draw upload w1")) {
+            return fail();
+        }
+    }
+    for (int pos = 0; pos < positions; ++pos) {
+        const float * row = logits + (size_t) pos * stride;
+        // The first row already has the right conditioning token.
+        if (pos) markov_delta<<<1, 256, 0, m.stream>>>(round, pos, m.d_draws, m.d_w1, m.count, m.d_change);
+        const auto * candidates = collect_candidates(row + round.first, pos ? m.d_change : nullptr,
+                                                      round.top_k + round.window);
+        markov_draw_kernel<<<1, 512, 0, m.stream>>>(round, pos, row, m.count, candidates, m.d_draws);
+    }
+    if (!check_cuda(cudaGetLastError(), "draw kernels") ||
+        !check_cuda(cudaMemcpyAsync(draws, m.d_draws, positions * sizeof(MarkovDraw),
+                                    cudaMemcpyDeviceToHost, m.stream), "draw results") ||
+        !check_cuda(cudaStreamSynchronize(m.stream), "draw sync")) {
+        return fail();
+    }
+    return draws[positions - 1].size > 0;
 }

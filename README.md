@@ -24,14 +24,14 @@ Drop-in FP16/FP32 GGUF weights + tokenizers/configs: **[higa2515/ACE-Music-V1-Fl
 
 ### Speed Comparison & Mathematical Equivalence (V100 / PG500-216 `sm_70`, 30s FP16, `seed=42`, `--draft-text 7 --draft-music 7`)
 
-| Stage | Official Upstream (`54cc099`) | Earlier V100 (`build-sm70`) | Latest (`d97f66e`) | Generation Speed (Latest) | Speedup vs. Official | Mathematical Equivalence |
+| Stage | Official Upstream (`54cc099`) | Earlier V100 (`build-sm70`) | `d97f66e` | Speed at `d97f66e` | Speedup vs. Official | Mathematical Equivalence |
 | --- | --- | --- | --- | --- | --- | --- |
 | **LM** (187 Plan + 750 Music = 937 tok) | `9.911 s` (`95 tok/s`) | `4.068 s` (`230 tok/s`) | **`3.910 s`** | **`240 tok/s`** (Music: `~245 tok/s`) | **2.53×** (`-60.5%`) | vs. `build-sm70` only: **100% bit-exact** (187/187 Plan, 750/750 Music) · vs. Official: Plan 187/187 & Metadata exact; Music diverges at frame `22` (FP16 Tensor Core rounding) |
-| **DiT** (`750` frames, 12 steps) | **Crashes** (`EXIT=134`, arch 700 error) | `0.796 s` (`37.7× RT`) | **`0.796 s`** | **`37.7× real-time`** (`942 frames/s`) | **Fixes `sm_70` crash** | vs. `build-sm70` only: **100% bit-exact** (`max_abs = 0.0`) · vs. Official (MLX/PyTorch): `dit.h` q/k norm aligned to `x * rsqrt(sum(x^2) + 1e-6)`; SNR vs. official reference pending V100 re-measurement |
+| **DiT** (`750` frames, 12 steps) | **Crashes** (`EXIT=134`, arch 700 error) | `0.796 s` (`37.7× RT`) | **`0.796 s`** | **`37.7× real-time`** (`942 frames/s`) | **Fixes `sm_70` crash** | vs. `build-sm70` only: **100% bit-exact** (`max_abs = 0.0`) |
 | **AudioDecoder** (`48 kHz stereo 30s`) | `97.342 s` (`0.31× RT`) | `1.337 s` (`22.4× RT`) | **`1.284 s`** | **`23.4× real-time`** | **75.8×** (`-98.7%`) | vs. `build-sm70` only: **100% bit-exact** (`max_abs = 0.0`) · vs. Official FP32: **`SNR 63.15 dB`**, **`cos = 0.99999976`** (`max_abs = 2.668e-03`) |
 | **Total (30 s song compute)** | **N/A** (`107.25 s+`, DiT crashes) | `6.201 s` (`4.8× RT`) | **`5.990 s`** | **`5.0× real-time`** | **>17.9×** (and actually runs on V100) | End-to-end 100% bit-exact vs. earlier V100 `build-sm70` only |
 
-*Note: "100% bit-exact" applies strictly to comparisons against the earlier V100 `build-sm70` build, not against official upstream FP32/BF16 outputs. For DiT, `dit.h` aligns q/k normalization to the same `x * rsqrt(sum(x^2) + 1e-6)` formula as the MLX/PyTorch reference implementations; DiT SNR against the official MLX/PyTorch reference has not yet been re-measured on V100 (only comparison against `build-sm70` is measured above).*
+The exact matches in this table use the earlier V100 build as the baseline. A separate [15-step comparison with PyTorch FP32](V100.md#v100-validation) measured 63.86 dB SNR for the DiT latent and 61.05 dB for decoded stereo PCM.
 
 ### Actual VRAM Usage, ~10-Min Song & 16GB / 8GB Floor (`acemusic serve`, FP16)
 
@@ -51,6 +51,7 @@ Measured on live `V100-PCIE-32GB` and `cudaMalloc`-clamped `PG500-216` (`build-s
 
 ```bash
 # 1. Build for Volta (sm_70)
+cargo build --release --locked
 cmake -S src/cpp -B src/cpp/build-sm70 \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_CUDA=ON \

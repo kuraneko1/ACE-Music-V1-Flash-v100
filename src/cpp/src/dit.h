@@ -28,10 +28,10 @@
 #include <vector>
 
 struct DitLayer {
-    struct ggml_tensor *norm1, *norm2, *gate, *up, *down;
+    struct ggml_tensor *norm1, *norm2, *gate, *up, *gate_up, *down;
     struct ggml_tensor *refiner_key, *refiner_value, *refiner_scale;
     // Full attention; q is NULL in a GDN layer.
-    struct ggml_tensor *q, *k, *v, *o, *q_norm, *k_norm;
+    struct ggml_tensor *q, *k, *v, *kv, *o, *q_norm, *k_norm;
     // Gated delta network.
     struct ggml_tensor *qkv, *z, *a, *b, *out, *conv, *dt_bias, *decay, *gdn_norm;
 };
@@ -69,6 +69,11 @@ struct Dit {
     int                   graph_prompt, graph_lyric, graph_audio;
     struct ggml_tensor *  in_value, *in_source, *in_mask, *in_marks, *in_codes, *in_prompt, *in_lyric, *in_time;
     struct ggml_tensor *  in_positions, *in_reverse, *velocity;
+
+    // Host staging buffers for async input upload and exact replay before --profile.
+    bool                  profile = false;
+    std::vector<float>    in_wave, last_value, last_source, last_prompt, last_lyric;
+    std::vector<int32_t>  in_positions_buf, in_reverse_buf, last_mask, last_marks, last_codes;
 
     double seconds_backbone;  // time spent in backbone evaluations since load
     int    evaluations;
@@ -139,13 +144,36 @@ static void dit_load_tower(Dit * m, DitTower * t, const std::string & name) {
         }
         l.norm1       = load(p + "norm1");
         l.norm2       = load(p + "norm2");
-        l.gate        = load(p + "mlp.gate");
-        l.up          = load(p + "mlp.up");
+        {
+            struct ggml_tensor * gate_meta = ggml_get_tensor(m->file.meta, (p + "mlp.gate").c_str());
+            struct ggml_tensor * up_meta   = ggml_get_tensor(m->file.meta, (p + "mlp.up").c_str());
+            if (gate_meta && up_meta && gate_meta->ne[1] == up_meta->ne[1]) {
+                l.gate_up = gf_load_pair_fused(&m->weights, m->file, p + "mlp.gate", p + "mlp.up");
+                if (l.gate_up) {
+                    ggml_set_name(l.gate_up, (p + "mlp.gate_up").c_str());
+                }
+            }
+            if (!l.gate_up) {
+                l.gate = load(p + "mlp.gate");
+                l.up   = load(p + "mlp.up");
+            }
+        }
         l.down        = load(p + "mlp.down");
         l.q           = gf_try_load_tensor(&m->weights, m->file, p + "attn.q");
         if (l.q) {
-            l.k      = load(p + "attn.k");
-            l.v      = load(p + "attn.v");
+            struct ggml_tensor * k_meta = ggml_get_tensor(m->file.meta, (p + "attn.k").c_str());
+            struct ggml_tensor * v_meta = ggml_get_tensor(m->file.meta, (p + "attn.v").c_str());
+            const int64_t kv_dim = (int64_t) t->kv_heads * t->head_dim;
+            if (k_meta && v_meta && k_meta->ne[1] == kv_dim && v_meta->ne[1] == kv_dim) {
+                l.kv = gf_load_pair_fused(&m->weights, m->file, p + "attn.k", p + "attn.v");
+                if (l.kv) {
+                    ggml_set_name(l.kv, (p + "attn.kv").c_str());
+                }
+            }
+            if (!l.kv) {
+                l.k = load(p + "attn.k");
+                l.v = load(p + "attn.v");
+            }
             l.o      = load(p + "attn.o");
             l.q_norm = load(p + "attn.q_norm");
             l.k_norm = load(p + "attn.k_norm");
@@ -278,8 +306,16 @@ static struct ggml_tensor * dit_attention(struct ggml_context * ctx,
     struct ggml_tensor * q    = ggml_cont(ctx, ggml_view_3d(ctx, both, D, t.heads, S, both->nb[1], both->nb[2], 0));
     struct ggml_tensor * gate =
         ggml_cont(ctx, ggml_view_3d(ctx, both, D, t.heads, S, both->nb[1], both->nb[2], (size_t) D * both->nb[0]));
-    struct ggml_tensor * k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.k, x), D, t.kv_heads, S);
-    struct ggml_tensor * v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.v, x), D, t.kv_heads, S);
+    struct ggml_tensor * k, * v;
+    if (l.kv) {
+        struct ggml_tensor * kv = ggml_mul_mat(ctx, l.kv, x);  // [2 * D * kv_heads, S]
+        const size_t kv_off = (size_t) (D * t.kv_heads) * kv->nb[0];
+        k = ggml_view_3d(ctx, kv, D, t.kv_heads, S, (size_t) D * kv->nb[0], kv->nb[1], 0);
+        v = ggml_view_3d(ctx, kv, D, t.kv_heads, S, (size_t) D * kv->nb[0], kv->nb[1], kv_off);
+    } else {
+        k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.k, x), D, t.kv_heads, S);
+        v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.v, x), D, t.kv_heads, S);
+    }
     q                      = dit_norm(ctx, q, l.q_norm, t.eps);
     k                      = dit_norm(ctx, k, l.k_norm, t.eps);
 
@@ -353,7 +389,8 @@ static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
 
     // The result holds the S output rows followed by the final state; the op divides the
     // query by sqrt(D) itself.
-    struct ggml_tensor * scan = ggml_gated_delta_net(ctx, q, k, v, decay, beta, m->zero_state, 1);
+    struct ggml_tensor * scan = ggml_gated_delta_net_ext(ctx, q, k, v, decay, beta, m->zero_state,
+                                                        nullptr, nullptr, nullptr, nullptr, false);
     struct ggml_tensor * out  = ggml_reshape_3d(ctx, ggml_view_2d(ctx, scan, D * H, S, scan->nb[1], 0), D, H, S);
 
     // RMS norm per head, then the SiLU gate of a separate projection.
@@ -409,8 +446,9 @@ static struct ggml_tensor * dit_tower(struct ggml_context * ctx,
         }
         x      = ggml_add(ctx, x, update);
         normed = dit_norm(ctx, x, l.norm2, t.eps);
-        struct ggml_tensor * inner =
-            ggml_swiglu_split(ctx, ggml_mul_mat(ctx, l.gate, normed), ggml_mul_mat(ctx, l.up, normed));
+        struct ggml_tensor * inner = l.gate_up
+            ? ggml_swiglu(ctx, ggml_mul_mat(ctx, l.gate_up, normed))
+            : ggml_swiglu_split(ctx, ggml_mul_mat(ctx, l.gate, normed), ggml_mul_mat(ctx, l.up, normed));
         ggml_tensor * projected;
         if (scale_final_projection && i + 1 == t.layers.size()) {
             // Reduce the magnitude of the FP16 product by a power of two.
@@ -459,11 +497,13 @@ static std::vector<float> dit_encode_text_once(Dit *               m,
     std::vector<float>       rows((size_t) n * t.hidden);
     std::vector<int32_t>     order(n);
     std::vector<ggml_fp16_t> causal((size_t) n * n);
+    const ggml_fp16_t        fp16_zero   = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t        fp16_neginf = ggml_fp32_to_fp16(-INFINITY);
     for (int i = 0; i < n; i++) {
         ggml_fp16_to_fp32_row(table + (size_t) ids[i] * t.hidden, rows.data() + (size_t) i * t.hidden, t.hidden);
         order[i] = i;
         for (int j = 0; j < n; j++) {
-            causal[(size_t) i * n + j] = ggml_fp32_to_fp16(j <= i ? 0.0f : -INFINITY);  // query i, key j
+            causal[(size_t) i * n + j] = j <= i ? fp16_zero : fp16_neginf;  // query i, key j
         }
     }
     ggml_backend_tensor_set(tokens, rows.data(), 0, rows.size() * sizeof(float));
@@ -481,24 +521,16 @@ static std::vector<float> dit_encode_text(Dit *               m,
                                           const ggml_fp16_t * table,
                                           const int32_t *     ids,
                                           int                 n) {
-    auto rows = dit_encode_text_once(m, t, table, ids, n, false);
-    if (&t != &m->lyric || t.layers.empty() || t.layers.back().down->type != GGML_TYPE_F16) {
-        return rows;
-    }
-
-    // Check once at the text-cache boundary. A long lyric can overflow on some
-    // FP16 kernels even when the same device encoded a short warmup correctly.
-    const auto finite = [](float value) {
-        return std::isfinite(value);
-    };
-    if (std::all_of(rows.begin(), rows.end(), finite)) {
-        return rows;
-    }
-    fprintf(stderr, "[DiT] Non-finite lyric encoding; retrying the final FP16 projection with scaling\n");
-    rows = dit_encode_text_once(m, t, table, ids, n, true);
-    if (!std::all_of(rows.begin(), rows.end(), finite)) {
-        fprintf(stderr, "[DiT] FATAL: non-finite lyric encoding after the FP16 retry (%d tokens)\n", n);
-        exit(1);
+    const bool scale_final = (&t == &m->lyric && !t.layers.empty() && t.layers.back().down->type == GGML_TYPE_F16);
+    auto rows = dit_encode_text_once(m, t, table, ids, n, scale_final);
+    if (scale_final) {
+        const auto finite = [](float value) {
+            return std::isfinite(value);
+        };
+        if (!std::all_of(rows.begin(), rows.end(), finite)) {
+            fprintf(stderr, "[DiT] FATAL: non-finite lyric encoding with FP16 scaling (%d tokens)\n", n);
+            exit(1);
+        }
     }
     return rows;
 }
@@ -581,31 +613,40 @@ struct DitCondition {
     int                  frames;
 };
 
-// One backbone evaluation: `value` [frames, 128] at ODE time `time` -> velocity [frames, 128].
-static void dit_velocity(Dit * m, const DitCondition & c, const float * value, float time, float * velocity) {
+// Upload all backbone graph inputs asynchronously from the host staging buffers.
+static void dit_set_inputs_async(Dit * m, const DitCondition & c, const float * value, float time) {
     const int prompt = (int) (c.prompt.size() / m->prompt.hidden), lyric = (int) (c.lyric.size() / m->lyric.hidden);
-    if (m->graph_audio != c.frames || m->graph_prompt != prompt || m->graph_lyric != lyric) {
-        dit_build(m, prompt, lyric, c.frames);
-    }
-    auto started = std::chrono::steady_clock::now();
-
     // The sinusoid of dit_model.TimestepEmbedding: cosines, then sines, of time * frequency.
-    const int          half = (int) m->in_time->ne[0] / 2;
-    std::vector<float> wave(2 * half);
+    const int half = (int) m->in_time->ne[0] / 2;
+    m->in_wave.resize(2 * half);
     for (int i = 0; i < half; i++) {
         const float frequency = expf(-logf(10000.0f) * (float) i / (float) half);
-        wave[i]               = cosf(time * frequency);
-        wave[half + i]        = sinf(time * frequency);
+        m->in_wave[i]         = cosf(time * frequency);
+        m->in_wave[half + i]  = sinf(time * frequency);
     }
-    const int            total = prompt + lyric + 2 + c.frames;
-    std::vector<int32_t> positions(total), reverse(total);
-    for (int i = 0; i < total; i++) {
-        positions[i] = i;
-        reverse[i]   = total - 1 - i;
+    const int total = prompt + lyric + 2 + c.frames;
+    if ((int) m->in_positions_buf.size() != total) {
+        m->in_positions_buf.resize(total);
+        m->in_reverse_buf.resize(total);
+        for (int i = 0; i < total; i++) {
+            m->in_positions_buf[i] = i;
+            m->in_reverse_buf[i]   = total - 1 - i;
+        }
+    }
+    // Only the standalone profiler needs copies after the solver releases its inputs.
+    if (m->profile) {
+        m->last_value.assign(value, value + (size_t) c.frames * 128);
+        m->last_source = c.source;
+        m->last_mask   = c.mask;
+        m->last_marks  = c.marks;
+        m->last_codes  = c.codes;
+        m->last_prompt = c.prompt;
+        m->last_lyric  = c.lyric;
     }
     // The allocator may reuse an input's memory after its last reader, so all are set again.
-    auto set = [](struct ggml_tensor * tensor, const void * data) {
-        ggml_backend_tensor_set(tensor, data, 0, ggml_nbytes(tensor));
+    auto set = [&](struct ggml_tensor * tensor, const void * data) {
+        ggml_backend_t b = ggml_backend_sched_get_tensor_backend(m->sched, tensor);
+        ggml_backend_tensor_set_async(b ? b : m->backends.backend, tensor, data, 0, ggml_nbytes(tensor));
     };
     set(m->in_value, value);
     set(m->in_source, c.source.data());
@@ -614,11 +655,47 @@ static void dit_velocity(Dit * m, const DitCondition & c, const float * value, f
     set(m->in_codes, c.codes.data());
     set(m->in_prompt, c.prompt.data());
     set(m->in_lyric, c.lyric.data());
-    set(m->in_time, wave.data());
-    set(m->in_positions, positions.data());
-    set(m->in_reverse, reverse.data());
-    ggml_backend_sched_graph_compute(m->sched, m->graph);
-    ggml_backend_tensor_get(m->velocity, velocity, 0, ggml_nbytes(m->velocity));
+    set(m->in_time, m->in_wave.data());
+    set(m->in_positions, m->in_positions_buf.data());
+    set(m->in_reverse, m->in_reverse_buf.data());
+}
+
+// Re-upload the last step's exact inputs and synchronize (e.g. before profile_graph).
+static void dit_set_inputs(Dit * m) {
+    if (!m->graph || m->last_value.empty()) {
+        return;
+    }
+    auto set = [&](struct ggml_tensor * tensor, const void * data) {
+        ggml_backend_t b = ggml_backend_sched_get_tensor_backend(m->sched, tensor);
+        ggml_backend_tensor_set_async(b ? b : m->backends.backend, tensor, data, 0, ggml_nbytes(tensor));
+    };
+    set(m->in_value, m->last_value.data());
+    set(m->in_source, m->last_source.data());
+    set(m->in_mask, m->last_mask.data());
+    set(m->in_marks, m->last_marks.data());
+    set(m->in_codes, m->last_codes.data());
+    set(m->in_prompt, m->last_prompt.data());
+    set(m->in_lyric, m->last_lyric.data());
+    set(m->in_time, m->in_wave.data());
+    set(m->in_positions, m->in_positions_buf.data());
+    set(m->in_reverse, m->in_reverse_buf.data());
+    ggml_backend_sched_synchronize(m->sched);
+}
+
+// One backbone evaluation: `value` [frames, 128] at ODE time `time` -> velocity [frames, 128].
+static void dit_velocity(Dit * m, const DitCondition & c, const float * value, float time, float * velocity) {
+    const int prompt = (int) (c.prompt.size() / m->prompt.hidden), lyric = (int) (c.lyric.size() / m->lyric.hidden);
+    if (m->graph_audio != c.frames || m->graph_prompt != prompt || m->graph_lyric != lyric) {
+        dit_build(m, prompt, lyric, c.frames);
+    }
+    auto started = std::chrono::steady_clock::now();
+
+    dit_set_inputs_async(m, c, value, time);
+    GGML_ASSERT(ggml_backend_sched_graph_compute_async(m->sched, m->graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_t out_b = ggml_backend_sched_get_tensor_backend(m->sched, m->velocity);
+    ggml_backend_tensor_get_async(out_b ? out_b : m->backends.backend,
+                                  m->velocity, velocity, 0, ggml_nbytes(m->velocity));
+    ggml_backend_sched_synchronize(m->sched);
     m->seconds_backbone += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     m->evaluations++;
 }

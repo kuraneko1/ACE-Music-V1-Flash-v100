@@ -179,6 +179,9 @@ class Executor:
         self.thread = None
         self.lock = Lock()
         self.media_lock = Lock()
+        self._track_gain_lock = Lock()
+        self._track_gain_cache = {}
+        self._sheetsage2 = None
         self.warmup_started = perf_counter()
         self.warmup_finished = None
         self.info = {
@@ -648,6 +651,18 @@ class Executor:
             result["restore_error"] = "Could not restore the resident models; check the service log"
         return result
 
+    def _cached_track_gain(self, key, audio, compute_gain):
+        with self._track_gain_lock:
+            gain = self._track_gain_cache.get(key)
+        if gain is not None:
+            return gain
+        gain = compute_gain(audio)
+        with self._track_gain_lock:
+            if len(self._track_gain_cache) >= 64:
+                self._track_gain_cache.pop(next(iter(self._track_gain_cache)))
+            self._track_gain_cache[key] = gain
+        return gain
+
     def media(self, op, data):
         # These are computations over Rust-selected files, with no library/settings writes.
         from .audio_output import (
@@ -663,7 +678,9 @@ class Executor:
             folder = Path(data["folder"]).expanduser().resolve()
             result = {"folder": str(folder), "python": str(environment_python(folder))}
             try:
-                report = SheetSage2().run(folder, "--check")
+                if self._sheetsage2 is None:
+                    self._sheetsage2 = SheetSage2()
+                report = self._sheetsage2.run(folder, "--check")
                 result.update(report, ready=bool(report.get("ok")))
                 if not result["ready"]:
                     result["error"] = "Missing " + ", ".join(report.get("missing", []))
@@ -682,6 +699,10 @@ class Executor:
                 lyrics=tags["lyrics"][: 4096 - len(tags["caption"][:4096])],
             )
             audio.astype("<f4").tofile(directory / "audio.f32")
+            recording_key = str(directory / "audio.f32")
+            with self._track_gain_lock:
+                for key in [k for k in self._track_gain_cache if k[0] == recording_key]:
+                    del self._track_gain_cache[key]
             return {
                 "options": options,
                 "samples": len(audio),
@@ -697,7 +718,13 @@ class Executor:
             return {"file": path.name}
         if op == "pcm":
             start, end = data["start"], data["end"]
-            samples = processed_range(audio, start, end, track_gain(audio)) if data["track"] else audio[start:end]
+            if data["track"]:
+                stat = recording.stat() if len(audio) else None
+                key = (str(recording), len(audio), stat.st_ino, stat.st_mtime_ns) if stat else None
+                gain = self._cached_track_gain(key, audio, track_gain) if key else 1.0
+                samples = processed_range(audio, start, end, gain)
+            else:
+                samples = audio[start:end]
             path = directory / data["file"]
             samples.astype("<f4").tofile(path)
             return {"file": path.name}
@@ -719,7 +746,9 @@ class Executor:
             folder.mkdir(parents=True, exist_ok=True)
             source = folder / "song.flac"
             write_audio(audio, source, "flac")
-            result = SheetSage2().run(
+            if self._sheetsage2 is None:
+                self._sheetsage2 = SheetSage2()
+            result = self._sheetsage2.run(
                 Path(data["folder"]),
                 "--audio",
                 str(source),
@@ -742,6 +771,8 @@ class Executor:
                 session.request_cancel()
         if self.thread:
             self.thread.join()
+        if self._sheetsage2 is not None:
+            self._sheetsage2.close()
         if self.pipeline:
             self.pipeline.close()
 
