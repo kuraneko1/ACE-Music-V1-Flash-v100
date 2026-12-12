@@ -227,6 +227,8 @@ class Compatibility(unittest.TestCase):
         self.folder = Path(self.temp.name)
         self.env = dict(
             os.environ,
+            # The list fixture formats its fixed Unix timestamp in UTC+8.
+            TZ="Asia/Shanghai",
             ACEMUSIC_HOST=f"http://127.0.0.1:{self.server.server_port}",
             PYTHONPATH=str(ROOT),
         )

@@ -130,6 +130,10 @@
  },
  {
   "same": "/flac",
+  "linux_x86_64": {
+   "sha256": "859282455734d4677609ed8fbdac1327c1d53d5e4eab74d308b271d50c4c9d23",
+   "bytes": 1521
+  },
   "value": {
    "sha256": "ad8c8b4eccadca17728990283d805334b9ba42d572257595280b887c32e6bae9",
    "bytes": 1541
@@ -141,6 +145,10 @@
  },
  {
   "same": "/mp3",
+  "linux_x86_64": {
+   "sha256": "2893e7967052aadd15e54371d0eacbf9e36fa7f93856baedd021d35027f8193d",
+   "bytes": 15360
+  },
   "value": {
    "sha256": "1abdd638eede0781038c6828c9b3d682e8d664d6b50a3325922d19376bcfc6ae",
    "bytes": 15360
@@ -152,6 +160,10 @@
  },
  {
   "same": "/wav",
+  "linux_x86_64": {
+   "sha256": "e2ffcab8d1334217f215cd59703b5aa6301190979d2782cd19730f1baad04c30",
+   "bytes": 92204
+  },
   "value": {
    "sha256": "dd4d42b10504477ab587ec4e3b371f3e53f199d08997038544df62fe0504e424",
    "bytes": 92204
