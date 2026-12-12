@@ -844,28 +844,23 @@ static void sample_speculative(Engine & e, const Recipe & r, const std::vector<l
         q.resize(greedy.size());
         const auto sampling_started = std::chrono::steady_clock::now();
 #if defined(ACEMUSIC_MARKOV_GPU)
-        bool uploaded_round = false;
-        bool gpu_round_ok   = true;
+        bool gpu_round_ok = true;
 #endif
         for (size_t j = 0; j < greedy.size(); j++) {
             const float * logits = llama_get_logits_ith(e.draft_context, (int32_t) j);
             bool used_sparse = false;
             if (j > 0 && proposed[j - 1] != greedy[j - 1] && r.allow_first >= 0 && g_markov.rank > 0) {
 #if defined(ACEMUSIC_MARKOV_GPU)
-                if (gpu_round_ok && !uploaded_round) {
+                bool pos_uploaded = false;
+                if (gpu_round_ok) {
                     markov_ensure_range(g_markov, r.allow_first, r.allow_last);
                     if (g_markov.gpu_ready) {
-                        const int start_pos = (int) j - 1;
-                        const int n_total   = std::min<int>((int) greedy.size() - 1, 16);
-                        if (start_pos < n_total) {
-                            const float * slices[16];
-                            const int n_up = n_total - start_pos;
-                            for (int k = 0; k < n_up; ++k) {
-                                slices[k] = llama_get_logits_ith(e.draft_context, start_pos + k + 1) + r.allow_first;
-                            }
-                            const int up_rc = markov_gpu_upload_round(start_pos, slices, n_up);
+                        const int pos = (int) j - 1;
+                        if (pos < 16) {
+                            const float * slice = logits + r.allow_first;
+                            const int up_rc = markov_gpu_upload_round(pos, &slice, 1);
                             if (up_rc > 0) {
-                                uploaded_round = true;
+                                pos_uploaded = true;
                             } else {
                                 gpu_round_ok = false;
                                 if (up_rc == -2) {
@@ -877,7 +872,7 @@ static void sample_speculative(Engine & e, const Recipe & r, const std::vector<l
                         }
                     }
                 }
-                if (g_markov.gpu_ready && gpu_round_ok && uploaded_round && r.top_k > 0) {
+                if (g_markov.gpu_ready && gpu_round_ok && pos_uploaded && r.top_k > 0) {
                     const int rank = g_markov.rank;
                     static thread_local std::vector<float> change, other;
                     if ((int) change.size() < rank) {
@@ -924,7 +919,7 @@ static void sample_speculative(Engine & e, const Recipe & r, const std::vector<l
                     markov_correct(g_markov, logits, corrected.data(), r.allow_first, r.allow_last,
                                    proposed[j - 1], greedy[j - 1],
 #if defined(ACEMUSIC_MARKOV_GPU)
-                                   (gpu_round_ok && uploaded_round) ? (int) j - 1 : -1
+                                   (gpu_round_ok && pos_uploaded) ? (int) j - 1 : -1
 #else
                                    -1
 #endif

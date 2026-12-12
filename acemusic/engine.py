@@ -181,6 +181,7 @@ class Executor:
         self.media_lock = Lock()
         self._track_gain_lock = Lock()
         self._track_gain_cache = {}
+        self._sheetsage2 = None
         self.warmup_started = perf_counter()
         self.warmup_finished = None
         self.info = {
@@ -677,7 +678,9 @@ class Executor:
             folder = Path(data["folder"]).expanduser().resolve()
             result = {"folder": str(folder), "python": str(environment_python(folder))}
             try:
-                report = SheetSage2().run(folder, "--check")
+                if self._sheetsage2 is None:
+                    self._sheetsage2 = SheetSage2()
+                report = self._sheetsage2.run(folder, "--check")
                 result.update(report, ready=bool(report.get("ok")))
                 if not result["ready"]:
                     result["error"] = "Missing " + ", ".join(report.get("missing", []))
@@ -741,7 +744,9 @@ class Executor:
             folder.mkdir(parents=True, exist_ok=True)
             source = folder / "song.flac"
             write_audio(audio, source, "flac")
-            result = SheetSage2().run(
+            if self._sheetsage2 is None:
+                self._sheetsage2 = SheetSage2()
+            result = self._sheetsage2.run(
                 Path(data["folder"]),
                 "--audio",
                 str(source),
@@ -764,6 +769,8 @@ class Executor:
                 session.request_cancel()
         if self.thread:
             self.thread.join()
+        if self._sheetsage2 is not None:
+            self._sheetsage2.close()
         if self.pipeline:
             self.pipeline.close()
 

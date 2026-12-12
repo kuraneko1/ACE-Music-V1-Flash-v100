@@ -17,22 +17,23 @@ struct MarkovCandHeader {
 };
 
 struct MarkovGpuState {
-    int               device       = 0;
-    int               count        = 0;
-    int               rank         = 0;
-    int               max_pos      = 0;
-    cudaStream_t      stream       = nullptr;
-    half *            d_w2         = nullptr;
-    float *           d_logits_all = nullptr; // [max_pos, count]
-    float *           d_out        = nullptr; // [count]
-    float *           d_change     = nullptr; // [rank]
-    int *             d_max_bits   = nullptr; // [1] ordered float bits for global max
-    int *             d_hist       = nullptr; // [MARKOV_HIST_BINS]
-    MarkovCandHeader *d_cand       = nullptr;
-    float *           h_logits_all = nullptr; // pinned [max_pos, count]
-    float *           h_out        = nullptr; // pinned [count]
-    float *           h_change     = nullptr; // pinned [rank]
-    MarkovCandHeader *h_cand       = nullptr; // pinned candidate output
+    int               device        = 0;
+    int               count         = 0;
+    int               rank          = 0;
+    int               max_pos       = 0;
+    int               ctrl_idx      = 0;
+    cudaStream_t      stream        = nullptr;
+    half *            d_w2          = nullptr;
+    float *           d_logits_all  = nullptr; // [max_pos, count]
+    float *           d_out         = nullptr; // [count]
+    float *           d_change      = nullptr; // [rank]
+    int *             d_max_bits[2] = { nullptr, nullptr }; // double-buffered global max
+    int *             d_hist[2]     = { nullptr, nullptr }; // double-buffered [MARKOV_HIST_BINS]
+    MarkovCandHeader *d_cand[2]     = { nullptr, nullptr }; // double-buffered candidate output
+    float *           h_logits_all  = nullptr; // pinned write-combined [max_pos, count]
+    float *           h_out         = nullptr; // pinned [count]
+    float *           h_change      = nullptr; // pinned write-combined [rank]
+    MarkovCandHeader *h_cand        = nullptr; // pinned candidate output
 };
 
 static MarkovGpuState g_mg;
@@ -53,8 +54,21 @@ __global__ void markov_correct_f16_max_kernel(
         const float * __restrict__ change,
         float *       __restrict__ logits_out,
         int *         __restrict__ d_max_bits,
+        int *         __restrict__ d_next_max_bits,
+        int *         __restrict__ d_next_hist,
+        int *         __restrict__ d_next_cand_count,
         const int count,
         const int rank8) {
+    if (blockIdx.x == 0 && d_next_max_bits) {
+        const int tid = threadIdx.y * 32 + threadIdx.x;
+        if (tid == 0) {
+            *d_next_max_bits   = float_to_ordered_int(-FLT_MAX);
+            *d_next_cand_count = 0;
+        }
+        for (int i = tid; i < MARKOV_HIST_BINS; i += rows_per_block * 32) {
+            d_next_hist[i] = 0;
+        }
+    }
     const int  row   = blockIdx.x * rows_per_block + threadIdx.y;
     const int  lane  = threadIdx.x;
     const bool valid = (row < count);
@@ -216,9 +230,11 @@ static void markov_gpu_free() {
     if (g_mg.d_logits_all) cudaFree(g_mg.d_logits_all);
     if (g_mg.d_out)        cudaFree(g_mg.d_out);
     if (g_mg.d_change)     cudaFree(g_mg.d_change);
-    if (g_mg.d_max_bits)   cudaFree(g_mg.d_max_bits);
-    if (g_mg.d_hist)       cudaFree(g_mg.d_hist);
-    if (g_mg.d_cand)       cudaFree(g_mg.d_cand);
+    for (int i = 0; i < 2; ++i) {
+        if (g_mg.d_max_bits[i]) cudaFree(g_mg.d_max_bits[i]);
+        if (g_mg.d_hist[i])     cudaFree(g_mg.d_hist[i]);
+        if (g_mg.d_cand[i])     cudaFree(g_mg.d_cand[i]);
+    }
     if (g_mg.h_logits_all) cudaFreeHost(g_mg.h_logits_all);
     if (g_mg.h_out)        cudaFreeHost(g_mg.h_out);
     if (g_mg.h_change)     cudaFreeHost(g_mg.h_change);
@@ -269,17 +285,24 @@ extern "C" int markov_gpu_init(int device_id, const uint16_t * h_w2_fp16, int co
         !check_cuda(cudaMalloc(&g_mg.d_logits_all, all_bytes), "init cudaMalloc d_logits_all") ||
         !check_cuda(cudaMalloc(&g_mg.d_out, row_bytes), "init cudaMalloc d_out") ||
         !check_cuda(cudaMalloc(&g_mg.d_change, ch_bytes), "init cudaMalloc d_change") ||
-        !check_cuda(cudaMalloc(&g_mg.d_max_bits, sizeof(int)), "init cudaMalloc d_max_bits") ||
-        !check_cuda(cudaMalloc(&g_mg.d_hist, MARKOV_HIST_BINS * sizeof(int)), "init cudaMalloc d_hist") ||
-        !check_cuda(cudaMalloc(&g_mg.d_cand, sizeof(MarkovCandHeader)), "init cudaMalloc d_cand") ||
-        !check_cuda(cudaHostAlloc(&g_mg.h_logits_all, all_bytes, cudaHostAllocDefault), "init cudaHostAlloc h_logits_all") ||
+        !check_cuda(cudaMalloc(&g_mg.d_max_bits[0], sizeof(int)), "init cudaMalloc d_max_bits[0]") ||
+        !check_cuda(cudaMalloc(&g_mg.d_max_bits[1], sizeof(int)), "init cudaMalloc d_max_bits[1]") ||
+        !check_cuda(cudaMalloc(&g_mg.d_hist[0], MARKOV_HIST_BINS * sizeof(int)), "init cudaMalloc d_hist[0]") ||
+        !check_cuda(cudaMalloc(&g_mg.d_hist[1], MARKOV_HIST_BINS * sizeof(int)), "init cudaMalloc d_hist[1]") ||
+        !check_cuda(cudaMalloc(&g_mg.d_cand[0], sizeof(MarkovCandHeader)), "init cudaMalloc d_cand[0]") ||
+        !check_cuda(cudaMalloc(&g_mg.d_cand[1], sizeof(MarkovCandHeader)), "init cudaMalloc d_cand[1]") ||
+        !check_cuda(cudaHostAlloc(&g_mg.h_logits_all, all_bytes, cudaHostAllocWriteCombined), "init cudaHostAlloc h_logits_all") ||
         !check_cuda(cudaHostAlloc(&g_mg.h_out, row_bytes, cudaHostAllocDefault), "init cudaHostAlloc h_out") ||
-        !check_cuda(cudaHostAlloc(&g_mg.h_change, ch_bytes, cudaHostAllocDefault), "init cudaHostAlloc h_change") ||
+        !check_cuda(cudaHostAlloc(&g_mg.h_change, ch_bytes, cudaHostAllocWriteCombined), "init cudaHostAlloc h_change") ||
         !check_cuda(cudaHostAlloc(&g_mg.h_cand, sizeof(MarkovCandHeader), cudaHostAllocDefault), "init cudaHostAlloc h_cand")) {
         markov_gpu_free();
         return 0;
     }
-    if (!check_cuda(cudaMemcpyAsync(g_mg.d_w2, h_w2_fp16, w2_bytes, cudaMemcpyHostToDevice, g_mg.stream), "init cudaMemcpyAsync d_w2") ||
+    g_mg.ctrl_idx = 0;
+    markov_reset_ctrl_kernel<<<1, MARKOV_HIST_BINS, 0, g_mg.stream>>>(g_mg.d_max_bits[0], g_mg.d_hist[0], &g_mg.d_cand[0]->count);
+    markov_reset_ctrl_kernel<<<1, MARKOV_HIST_BINS, 0, g_mg.stream>>>(g_mg.d_max_bits[1], g_mg.d_hist[1], &g_mg.d_cand[1]->count);
+    if (!check_cuda(cudaGetLastError(), "init reset_ctrl launch") ||
+        !check_cuda(cudaMemcpyAsync(g_mg.d_w2, h_w2_fp16, w2_bytes, cudaMemcpyHostToDevice, g_mg.stream), "init cudaMemcpyAsync d_w2") ||
         !check_cuda(cudaStreamSynchronize(g_mg.stream), "init cudaStreamSynchronize")) {
         markov_gpu_free();
         return 0;
@@ -335,7 +358,7 @@ extern "C" const float * markov_gpu_correct_pos(int pos, const float * change) {
     const dim3 block(32, rows_per_block, 1);
     markov_correct_f16_max_kernel<rows_per_block><<<grid, block, 0, g_mg.stream>>>(
         g_mg.d_w2, g_mg.d_logits_all + (size_t) pos * g_mg.count, g_mg.d_change, g_mg.d_out,
-        nullptr, g_mg.count, g_mg.rank >> 3);
+        nullptr, nullptr, nullptr, nullptr, g_mg.count, g_mg.rank >> 3);
     if (!check_cuda(cudaGetLastError(), "correct_pos kernel launch") ||
         !check_cuda(cudaMemcpyAsync(g_mg.h_out, g_mg.d_out, (size_t) g_mg.count * sizeof(float),
                                     cudaMemcpyDeviceToHost, g_mg.stream),
@@ -371,36 +394,35 @@ extern "C" int markov_gpu_correct_topk_pos(
         markov_gpu_free();
         return -2;
     }
-    markov_reset_ctrl_kernel<<<1, MARKOV_HIST_BINS, 0, g_mg.stream>>>(g_mg.d_max_bits, g_mg.d_hist, &g_mg.d_cand->count);
-    if (!check_cuda(cudaGetLastError(), "correct_topk reset_ctrl launch")) {
-        markov_gpu_free();
-        return -2;
-    }
+    const int cur = g_mg.ctrl_idx;
+    const int nxt = cur ^ 1;
+    g_mg.ctrl_idx = nxt;
 
     constexpr int rows_per_block = 4;
     const dim3 grid((unsigned) ((g_mg.count + rows_per_block - 1) / rows_per_block), 1, 1);
     const dim3 block(32, rows_per_block, 1);
     markov_correct_f16_max_kernel<rows_per_block><<<grid, block, 0, g_mg.stream>>>(
         g_mg.d_w2, g_mg.d_logits_all + (size_t) pos * g_mg.count, g_mg.d_change, g_mg.d_out,
-        g_mg.d_max_bits, g_mg.count, g_mg.rank >> 3);
+        g_mg.d_max_bits[cur], g_mg.d_max_bits[nxt], g_mg.d_hist[nxt], &g_mg.d_cand[nxt]->count,
+        g_mg.count, g_mg.rank >> 3);
     if (!check_cuda(cudaGetLastError(), "correct_topk correct_f16_max launch")) {
         markov_gpu_free();
         return -2;
     }
 
-    markov_hist_kernel<<<64, 256, 0, g_mg.stream>>>(g_mg.d_out, g_mg.d_max_bits, g_mg.d_hist, g_mg.count);
+    markov_hist_kernel<<<64, 256, 0, g_mg.stream>>>(g_mg.d_out, g_mg.d_max_bits[cur], g_mg.d_hist[cur], g_mg.count);
     if (!check_cuda(cudaGetLastError(), "correct_topk hist launch")) {
         markov_gpu_free();
         return -2;
     }
     markov_collect_kernel<<<64, 256, 0, g_mg.stream>>>(
-        g_mg.d_out, g_mg.d_max_bits, g_mg.d_hist, g_mg.d_cand, g_mg.count, k_fetch);
+        g_mg.d_out, g_mg.d_max_bits[cur], g_mg.d_hist[cur], g_mg.d_cand[cur], g_mg.count, k_fetch);
     if (!check_cuda(cudaGetLastError(), "correct_topk collect launch")) {
         markov_gpu_free();
         return -2;
     }
 
-    if (!check_cuda(cudaMemcpyAsync(g_mg.h_cand, g_mg.d_cand, sizeof(MarkovCandHeader),
+    if (!check_cuda(cudaMemcpyAsync(g_mg.h_cand, g_mg.d_cand[cur], sizeof(MarkovCandHeader),
                                     cudaMemcpyDeviceToHost, g_mg.stream),
                     "correct_topk cudaMemcpyAsync cand") ||
         !check_cuda(cudaStreamSynchronize(g_mg.stream), "correct_topk cudaStreamSynchronize cand")) {

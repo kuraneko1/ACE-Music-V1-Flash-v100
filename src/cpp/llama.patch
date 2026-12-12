@@ -1488,7 +1488,7 @@ index 09b7f02..5e70fb6 100644
              (nb01 % 16 == 0) && (nb02 % 16 == 0) && (nb03 % 16 == 0) &&
              (nb1  % 16 == 0) && (nb2  % 16 == 0) && (nb3  % 16 == 0) &&
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index f2b3740..13d68f3 100644
+index f2b3740..23b7c54 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -868,16 +868,16 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
@@ -1512,6 +1512,42 @@ index f2b3740..13d68f3 100644
                  it = cuda_graphs.erase(it);
              } else {
                  ++it;
+@@ -3425,19 +3425,21 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+         if (graph_compatible) {
++            const bool first_call         = graph->node_props.empty();
+             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+ 
+             if (!graph->warmup_complete) {
+-                // Warmup: need at least 2 calls with no property change on the 2nd call
+-                if (!properties_changed) {
++                // Capture immediately on the first call for a new graph, or once properties stabilize after a change
++                if (!properties_changed || (first_call && graph->instances.empty())) {
+                     graph->warmup_complete = true;
+                     if (ggml_cuda_graph_debug_enabled()) {
+-                        GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
++                        GGML_LOG_DEBUG("%s: CUDA graph warmup complete%s\n", __func__,
++                                       first_call ? " (first call)" : "");
+                     }
+                     use_cuda_graph = true;
+                     cuda_graph_update_required = true;
+                 }
+-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
++                // else: properties keep changing (dynamic-shape graph) - execute directly until stable
+             } else {
+                 // Post-warmup: normal CUDA graph operation
+                 if (properties_changed) {
+@@ -3456,6 +3458,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+ #endif // USE_CUDA_GRAPH
+ 
+     if (use_cuda_graph && cuda_graph_update_required) {
++        // Ensure cuBLAS handle and workspace are initialized outside stream capture on Call 1
++        (void) cuda_ctx->cublas_handle();
++
+         // Start CUDA graph capture
+         {
+             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
 diff --git a/ggml/src/ggml-cuda/mmf.cuh b/ggml/src/ggml-cuda/mmf.cuh
 index 101c247..cd8ffcb 100644
 --- a/ggml/src/ggml-cuda/mmf.cuh

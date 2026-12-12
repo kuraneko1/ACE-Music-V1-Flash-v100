@@ -28,10 +28,10 @@
 #include <vector>
 
 struct DitLayer {
-    struct ggml_tensor *norm1, *norm2, *gate, *up, *down;
+    struct ggml_tensor *norm1, *norm2, *gate, *up, *gate_up, *down;
     struct ggml_tensor *refiner_key, *refiner_value, *refiner_scale;
     // Full attention; q is NULL in a GDN layer.
-    struct ggml_tensor *q, *k, *v, *o, *q_norm, *k_norm;
+    struct ggml_tensor *q, *k, *v, *kv, *o, *q_norm, *k_norm;
     // Gated delta network.
     struct ggml_tensor *qkv, *z, *a, *b, *out, *conv, *dt_bias, *decay, *gdn_norm;
 };
@@ -143,13 +143,36 @@ static void dit_load_tower(Dit * m, DitTower * t, const std::string & name) {
         }
         l.norm1       = load(p + "norm1");
         l.norm2       = load(p + "norm2");
-        l.gate        = load(p + "mlp.gate");
-        l.up          = load(p + "mlp.up");
+        {
+            struct ggml_tensor * gate_meta = ggml_get_tensor(m->file.meta, (p + "mlp.gate").c_str());
+            struct ggml_tensor * up_meta   = ggml_get_tensor(m->file.meta, (p + "mlp.up").c_str());
+            if (gate_meta && up_meta && gate_meta->ne[1] == up_meta->ne[1]) {
+                l.gate_up = gf_load_pair_fused(&m->weights, m->file, p + "mlp.gate", p + "mlp.up");
+                if (l.gate_up) {
+                    ggml_set_name(l.gate_up, (p + "mlp.gate_up").c_str());
+                }
+            }
+            if (!l.gate_up) {
+                l.gate = load(p + "mlp.gate");
+                l.up   = load(p + "mlp.up");
+            }
+        }
         l.down        = load(p + "mlp.down");
         l.q           = gf_try_load_tensor(&m->weights, m->file, p + "attn.q");
         if (l.q) {
-            l.k      = load(p + "attn.k");
-            l.v      = load(p + "attn.v");
+            struct ggml_tensor * k_meta = ggml_get_tensor(m->file.meta, (p + "attn.k").c_str());
+            struct ggml_tensor * v_meta = ggml_get_tensor(m->file.meta, (p + "attn.v").c_str());
+            const int64_t kv_dim = (int64_t) t->kv_heads * t->head_dim;
+            if (k_meta && v_meta && k_meta->ne[1] == kv_dim && v_meta->ne[1] == kv_dim) {
+                l.kv = gf_load_pair_fused(&m->weights, m->file, p + "attn.k", p + "attn.v");
+                if (l.kv) {
+                    ggml_set_name(l.kv, (p + "attn.kv").c_str());
+                }
+            }
+            if (!l.kv) {
+                l.k = load(p + "attn.k");
+                l.v = load(p + "attn.v");
+            }
             l.o      = load(p + "attn.o");
             l.q_norm = load(p + "attn.q_norm");
             l.k_norm = load(p + "attn.k_norm");
@@ -282,8 +305,16 @@ static struct ggml_tensor * dit_attention(struct ggml_context * ctx,
     struct ggml_tensor * q    = ggml_cont(ctx, ggml_view_3d(ctx, both, D, t.heads, S, both->nb[1], both->nb[2], 0));
     struct ggml_tensor * gate =
         ggml_cont(ctx, ggml_view_3d(ctx, both, D, t.heads, S, both->nb[1], both->nb[2], (size_t) D * both->nb[0]));
-    struct ggml_tensor * k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.k, x), D, t.kv_heads, S);
-    struct ggml_tensor * v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.v, x), D, t.kv_heads, S);
+    struct ggml_tensor * k, * v;
+    if (l.kv) {
+        struct ggml_tensor * kv = ggml_mul_mat(ctx, l.kv, x);  // [2 * D * kv_heads, S]
+        const size_t kv_off = (size_t) (D * t.kv_heads) * kv->nb[0];
+        k = ggml_view_3d(ctx, kv, D, t.kv_heads, S, (size_t) D * kv->nb[0], kv->nb[1], 0);
+        v = ggml_view_3d(ctx, kv, D, t.kv_heads, S, (size_t) D * kv->nb[0], kv->nb[1], kv_off);
+    } else {
+        k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.k, x), D, t.kv_heads, S);
+        v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.v, x), D, t.kv_heads, S);
+    }
     q                      = dit_norm(ctx, q, l.q_norm, t.eps);
     k                      = dit_norm(ctx, k, l.k_norm, t.eps);
 
@@ -413,8 +444,9 @@ static struct ggml_tensor * dit_tower(struct ggml_context * ctx,
         }
         x      = ggml_add(ctx, x, update);
         normed = dit_norm(ctx, x, l.norm2, t.eps);
-        struct ggml_tensor * inner =
-            ggml_swiglu_split(ctx, ggml_mul_mat(ctx, l.gate, normed), ggml_mul_mat(ctx, l.up, normed));
+        struct ggml_tensor * inner = l.gate_up
+            ? ggml_swiglu(ctx, ggml_mul_mat(ctx, l.gate_up, normed))
+            : ggml_swiglu_split(ctx, ggml_mul_mat(ctx, l.gate, normed), ggml_mul_mat(ctx, l.up, normed));
         ggml_tensor * projected;
         if (scale_final_projection && i + 1 == t.layers.size()) {
             // Reduce the magnitude of the FP16 product by a power of two.
