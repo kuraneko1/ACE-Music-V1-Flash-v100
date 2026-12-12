@@ -719,15 +719,6 @@ diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
              ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2, type_K, type_V>(ctx, dst);
              return;
          }
-@@ -217,7 +217,7 @@
-     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
-     //     are put into the template specialization without GQA optimizations.
-     // a mask with a head dimension is not shared by the Q heads of a K/V head
--    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
-+    bool use_gqa_opt = (!mask || mask->ne[2] == 1) && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
-     for (const ggml_tensor * t : {Q, K, V, mask}) {
-         if (t == nullptr || ggml_is_quantized(t->type)) {
-             continue;
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
