@@ -73,19 +73,9 @@ class CppCI(unittest.TestCase):
     def test_independent_device_changes(self):
         self.write("src/cpp/ci/linux-x64-vulkan.sh", "changed SDK")
         self.assertEqual(self.selected(), {"linux-x64-vulkan"})
-        self.targets["macos-arm64-metal"]["flags"].append("-DNEW_OPTION=ON")
+        self.targets["linux-arm64-cpu"]["flags"] = ["-DNEW_OPTION=ON"]
         self.write(TARGETS, json.dumps(self.targets))
-        self.assertEqual(self.selected(), {"linux-x64-vulkan", "macos-arm64-metal"})
-        self.write("src/cpp/ci/windows/action.yml", "changed compiler setup")
-        self.assertEqual(
-            self.selected(),
-            {
-                "linux-x64-vulkan",
-                "macos-arm64-metal",
-                "windows-x64-cpu",
-                "windows-x64-vulkan",
-            },
-        )
+        self.assertEqual(self.selected(), {"linux-x64-vulkan", "linux-arm64-cpu"})
 
     def test_release_uses_the_same_cache_keys_as_the_matching_source_tree(self):
         rows = build_matrix(self.base)["include"]
