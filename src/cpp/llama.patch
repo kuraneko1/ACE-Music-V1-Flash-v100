@@ -1,7 +1,15 @@
 diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef..553a9d4 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -1596,6 +1596,11 @@
+@@ -1,3 +1,6 @@
++#if defined(__AVX2__)
++#include <immintrin.h>
++#endif
+ #include "speculative.h"
+ 
+ #include "common.h"
+@@ -1596,6 +1599,11 @@ public:
  
              // DSpark: read from the first draft slot, truncate below the confidence threshold
              const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
@@ -13,7 +21,7 @@ diff --git a/common/speculative.cpp b/common/speculative.cpp
              for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                  const int32_t idx = beg + i;
  
-@@ -1603,21 +1608,16 @@
+@@ -1603,21 +1611,33 @@ public:
                      break;
                  }
  
@@ -28,10 +36,20 @@ diff --git a/common/speculative.cpp b/common/speculative.cpp
 +                const float * logits = llama_get_logits_ith(ctx_dft, idx);
 +                llama_token best_id = scan_beg;
 +                float best_val = logits[scan_beg];
-+                for (int32_t t = scan_beg + 1; t < scan_end; ++t) {
-+                    if (logits[t] > best_val) {
-+                        best_val = logits[t];
-+                        best_id  = t;
++                int32_t t = scan_beg + 1;
++#if defined(__AVX2__)
++                __m256 vmax = _mm256_set1_ps(best_val);
++                for (; t + 8 <= scan_end; t += 8) {
++                    __m256 v = _mm256_loadu_ps(logits + t);
++                    int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, vmax, _CMP_GT_OQ));
++                    if (mask) {
++                        for (int b = 0; b < 8; ++b) {
++                            if (logits[t + b] > best_val) {
++                                best_val = logits[t + b];
++                                best_id  = t + b;
++                            }
++                        }
++                        vmax = _mm256_set1_ps(best_val);
 +                    }
                  }
 -
@@ -40,14 +58,22 @@ diff --git a/common/speculative.cpp b/common/speculative.cpp
 -                common_sampler_accept(smpl, id, true);
 -
 -                result.push_back(id);
++#endif
++                for (; t < scan_end; ++t) {
++                    if (logits[t] > best_val) {
++                        best_val = logits[t];
++                        best_id  = t;
++                    }
++                }
 +                result.push_back(best_id);
              }
  
              if (result.size() < (size_t) params.n_min) {
 diff --git a/conversion/qwen.py b/conversion/qwen.py
+index 836d1f3..359584e 100644
 --- a/conversion/qwen.py
 +++ b/conversion/qwen.py
-@@ -1145,6 +1145,13 @@
+@@ -1145,6 +1145,13 @@ class DSparkModel(DFlashModel):
      def set_gguf_parameters(self):
          super().set_gguf_parameters()
          self.gguf_writer.add_sample_from_anchor(self._sample_from_anchor)
@@ -62,9 +88,10 @@ diff --git a/conversion/qwen.py b/conversion/qwen.py
          # confidence head is optional: vanilla-markov exports ship without it
          has_conf = any("confidence_head.proj" in name for name in self.model_tensors)
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
+index 39c1fbb..3fca539 100644
 --- a/ggml/cmake/common.cmake
 +++ b/ggml/cmake/common.cmake
-@@ -100,7 +100,12 @@
+@@ -100,7 +100,12 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
      list(REMOVE_DUPLICATES FA_COMBINATIONS)
  
      string(REPLACE ";" "," FA_QUANTS_DEFINE "${FA_QUANTS}")
@@ -78,10 +105,130 @@ diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
      foreach (TYPE_V IN LISTS FA_TYPES)
          foreach (TYPE_K IN LISTS FA_TYPES)
              if ("${TYPE_K}-${TYPE_V}" IN_LIST FA_COMBINATIONS)
+diff --git a/ggml/src/ggml-cuda/argmax.cu b/ggml/src/ggml-cuda/argmax.cu
+index 9be901e..0a71d89 100644
+--- a/ggml/src/ggml-cuda/argmax.cu
++++ b/ggml/src/ggml-cuda/argmax.cu
+@@ -66,6 +66,100 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
+     }
+ }
+ 
++
++static __global__ void argmax_f32_stage1(
++        const float * __restrict__ x,
++        float * __restrict__ part_val,
++        int32_t * __restrict__ part_idx,
++        const int64_t ncols) {
++    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
++    float maxval = -FLT_MAX;
++    int32_t argmax = -1;
++
++    const int64_t n4 = ncols >> 2;
++    const float4 * x4 = reinterpret_cast<const float4 *>(x);
++    for (int64_t i4 = tid; i4 < n4; i4 += stride) {
++        const float4 v = x4[i4];
++        const int32_t base = (int32_t) (i4 << 2);
++        if (v.x > maxval) { maxval = v.x; argmax = base;     }
++        if (v.y > maxval) { maxval = v.y; argmax = base + 1; }
++        if (v.z > maxval) { maxval = v.z; argmax = base + 2; }
++        if (v.w > maxval) { maxval = v.w; argmax = base + 3; }
++    }
++    for (int64_t col = (n4 << 2) + tid; col < ncols; col += stride) {
++        const float val = x[col];
++        if (val > maxval) { maxval = val; argmax = (int32_t) col; }
++    }
++
++#pragma unroll
++    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
++        const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
++        const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
++        if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
++            maxval = val;
++            argmax = col;
++        }
++    }
++
++    const int n_warps = blockDim.x / WARP_SIZE;
++    const int lane_id = threadIdx.x % WARP_SIZE;
++    const int warp_id = threadIdx.x / WARP_SIZE;
++    __shared__ float s_val[32];
++    __shared__ int32_t s_idx[32];
++    if (lane_id == 0) {
++        s_val[warp_id] = maxval;
++        s_idx[warp_id] = argmax;
++    }
++    __syncthreads();
++    if (warp_id == 0) {
++        maxval = (lane_id < n_warps) ? s_val[lane_id] : -FLT_MAX;
++        argmax = (lane_id < n_warps) ? s_idx[lane_id] : -1;
++#pragma unroll
++        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
++            const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
++            const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
++            if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
++                maxval = val;
++                argmax = col;
++            }
++        }
++        if (lane_id == 0) {
++            part_val[blockIdx.x] = maxval;
++            part_idx[blockIdx.x] = argmax;
++        }
++    }
++}
++
++static __global__ void argmax_f32_stage2(
++        const float * __restrict__ part_val,
++        const int32_t * __restrict__ part_idx,
++        int32_t * __restrict__ dst,
++        const int n_parts) {
++    float maxval = -FLT_MAX;
++    int32_t argmax = -1;
++    for (int i = threadIdx.x; i < n_parts; i += blockDim.x) {
++        const float val = part_val[i];
++        const int32_t col = part_idx[i];
++        if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
++            maxval = val;
++            argmax = col;
++        }
++    }
++#pragma unroll
++    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
++        const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
++        const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
++        if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
++            maxval = val;
++            argmax = col;
++        }
++    }
++    if (threadIdx.x == 0) {
++        dst[0] = argmax;
++    }
++}
++
+ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
+ 
+@@ -87,5 +181,13 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const dim3 blocks_dim(num_threads, 1, 1);
+     const dim3 blocks_num(num_blocks, 1, 1);
+ 
++    if (nrows == 1 && ne00 >= 16384 && (((uintptr_t) src0_d) & 15) == 0) {
++        constexpr int n_parts = 64;
++        ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), n_parts);
++        ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), n_parts);
++        argmax_f32_stage1<<<n_parts, 256, 0, stream>>>(src0_d, part_val.get(), part_idx.get(), ne00);
++        argmax_f32_stage2<<<1, WARP_SIZE, 0, stream>>>(part_val.get(), part_idx.get(), dst_d, n_parts);
++        return;
++    }
+     argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(src0_d, dst_d, ne00);
+ }
 diff --git a/ggml/src/ggml-cuda/binbcast.cu b/ggml/src/ggml-cuda/binbcast.cu
+index 7e1c5c3..d4897ff 100644
 --- a/ggml/src/ggml-cuda/binbcast.cu
 +++ b/ggml/src/ggml-cuda/binbcast.cu
-@@ -165,6 +165,53 @@
+@@ -165,6 +165,53 @@ static __global__ void k_bin_bcast_unravel(const src0_t *         src0,
      dst_row[i0] = ggml_cuda_cast<dst_t>(result);
  }
  
@@ -135,7 +282,7 @@ diff --git a/ggml/src/ggml-cuda/binbcast.cu b/ggml/src/ggml-cuda/binbcast.cu
  template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
  static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                    const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
-@@ -310,6 +357,47 @@
+@@ -310,6 +357,47 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor *
  
          GGML_ASSERT(ne2 * ne3 <= std::numeric_limits<unsigned int>::max());
  
@@ -183,10 +330,102 @@ diff --git a/ggml/src/ggml-cuda/binbcast.cu b/ggml/src/ggml-cuda/binbcast.cu
          const int block_size = 128;
  
          int64_t hne0 = std::max(ne0 / 2LL, 1LL);
+@@ -596,3 +684,45 @@ void ggml_cuda_op_repeat_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+             GGML_ASSERT(false);
+     }
+ }
++
++static __global__ void k_add_bias_3d_f32(
++        const float * __restrict__ src0,
++        const float * __restrict__ src1,
++        const float * __restrict__ bias,
++        float       * __restrict__ dst,
++        const int ne0, const int ne1, const int ne2,
++        const size_t s01, const size_t s02,
++        const size_t s11, const size_t s12,
++        const size_t d1,  const size_t d2) {
++    const int i0 = blockIdx.x * blockDim.x + threadIdx.x;
++    const int i1 = blockIdx.y * blockDim.y + threadIdx.y;
++    const int i2 = blockIdx.z;
++    if (i0 >= ne0 || i1 >= ne1 || i2 >= ne2) return;
++    const float bc = bias[i2];
++    const float a  = src0[size_t(i2) * s02 + size_t(i1) * s01 + i0];
++    const float b  = src1[size_t(i2) * s12 + size_t(i1) * s11 + i0];
++    dst[size_t(i2) * d2 + size_t(i1) * d1 + i0] = (a + b) + bc;
++}
++
++void ggml_cuda_op_add_bias_3d_f32(ggml_backend_cuda_context & ctx,
++                                  const ggml_tensor * src0,
++                                  const ggml_tensor * src1,
++                                  const ggml_tensor * bias,
++                                  ggml_tensor * dst) {
++    const int ne0 = (int) dst->ne[0];
++    const int ne1 = (int) dst->ne[1];
++    const int ne2 = (int) dst->ne[2];
++    const size_t s01 = src0->nb[1] / sizeof(float);
++    const size_t s02 = src0->nb[2] / sizeof(float);
++    const size_t s11 = src1->nb[1] / sizeof(float);
++    const size_t s12 = src1->nb[2] / sizeof(float);
++    const size_t d1  = dst->nb[1] / sizeof(float);
++    const size_t d2  = dst->nb[2] / sizeof(float);
++    const unsigned bx = std::min<unsigned>(ne0, 128);
++    const unsigned by = std::min<unsigned>(ne1, 128 / bx);
++    const dim3 block(bx, by, 1);
++    const dim3 grid((ne0 + bx - 1) / bx, (ne1 + by - 1) / by, (unsigned) ne2);
++    k_add_bias_3d_f32<<<grid, block, 0, ctx.stream()>>>(
++        (const float *) src0->data, (const float *) src1->data, (const float *) bias->data,
++        (float *) dst->data, ne0, ne1, ne2, s01, s02, s11, s12, d1, d2);
++}
+diff --git a/ggml/src/ggml-cuda/binbcast.cuh b/ggml/src/ggml-cuda/binbcast.cuh
+index 1262478..113333c 100644
+--- a/ggml/src/ggml-cuda/binbcast.cuh
++++ b/ggml/src/ggml-cuda/binbcast.cuh
+@@ -10,3 +10,5 @@ void ggml_cuda_op_repeat_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+ 
+ void ggml_cuda_op_fused_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int n_fuse);
+ void ggml_cuda_op_fused_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int n_fuse);
++
++void ggml_cuda_op_add_bias_3d_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * bias, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/concat.cu b/ggml/src/ggml-cuda/concat.cu
+index 0039ae4..8967b97 100644
+--- a/ggml/src/ggml-cuda/concat.cu
++++ b/ggml/src/ggml-cuda/concat.cu
+@@ -112,14 +112,18 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+           uint64_t   nb3) {
+     static_assert(dim >= 0 && dim <= 3, "dim must be in [0, 3]");
+ 
+-    const int64_t i1 = blockIdx.x;
++    const int64_t tiles0 = (ne0 + blockDim.x - 1) / blockDim.x;
++    const int64_t i1 = blockIdx.x / tiles0;
++    const int64_t tile0 = blockIdx.x - i1 * tiles0;
++    const int64_t i0 = tile0 * blockDim.x + threadIdx.x;
++    if (i0 >= ne0) return;
+ 
+     const T * x;
+ 
+     // gridDim.y and gridDim.z are capped at 65535, loop over the rest of ne2 and ne3
+     for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
+         for (int64_t i2 = blockIdx.y; i2 < ne2; i2 += gridDim.y) {
+-            for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
++            {
+                 if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+                     x = (const T *)(src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00);
+                 } else {
+@@ -166,7 +170,8 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
+     } else {
+         GGML_ASSERT(!ggml_is_quantized(src0->type));
+ 
+-        dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
++        const int64_t tiles0 = (dst->ne[0] + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE;
++        dim3 grid_dim((unsigned int)(dst->ne[1] * tiles0), std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
+         auto launch_kernel = [&](auto dim) {
+             concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                 (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
 diff --git a/ggml/src/ggml-cuda/conv2d.cu b/ggml/src/ggml-cuda/conv2d.cu
+index ea586eb..4d597ee 100644
 --- a/ggml/src/ggml-cuda/conv2d.cu
 +++ b/ggml/src/ggml-cuda/conv2d.cu
-@@ -123,6 +123,312 @@
+@@ -123,6 +123,312 @@ conv2d_pad_f16(const float * input, half * output, int iw, int ih, int pw, int p
          (unsigned) x < (unsigned) iw && (unsigned) y < (unsigned) ih ? input[(nc * ih + y) * iw + x] : 0.0f);
  }
  
@@ -499,7 +738,7 @@ diff --git a/ggml/src/ggml-cuda/conv2d.cu b/ggml/src/ggml-cuda/conv2d.cu
  template <int KW, int KH, bool use_mma>
  static __global__ void conv2d_implicit_gemm_f16(const half * __restrict__ input,
                                                  const half * __restrict__ weight,
-@@ -387,8 +693,9 @@
+@@ -387,8 +693,9 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
          turing_mma_available(device.cc) || amd_wmma_available(device.cc) || amd_mfma_available(device.cc);
      // Devices without a native fragment implementation in mma.cuh can share the tiling.
      const bool use_simt   = GGML_CUDA_CC_IS_MTHREADS(device.cc) || (GGML_CUDA_CC_IS_AMD(device.cc) && !use_mma && IC * KW * KH >= 64);
@@ -511,7 +750,7 @@ diff --git a/ggml/src/ggml-cuda/conv2d.cu b/ggml/src/ggml-cuda/conv2d.cu
      // Short reductions on small maps do not amortize conversion and launch costs.
      const bool small_conv = IC * KW * KH < 64 && OW * OH < 512;
  
-@@ -397,6 +704,95 @@
+@@ -397,6 +704,95 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const bool    padded_fits = padded_w > 0 && padded_w <= limit && padded_h > 0 && padded_h <= limit &&
                               padded_w * padded_h <= limit && IC * B <= limit / (padded_w * padded_h);
      const bool kernel_ok = kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32;
@@ -608,9 +847,10 @@ diff --git a/ggml/src/ggml-cuda/conv2d.cu b/ggml/src/ggml-cuda/conv2d.cu
          ggml_nelements(input) <= limit && ggml_nelements(kernel) <= limit && total <= limit && padded_fits &&
          PD_X >= 0 && PD_Y >= 0 && ST_X > 0 && ST_Y > 0 && DL_X > 0 && DL_Y > 0 &&
 diff --git a/ggml/src/ggml-cuda/cpy.cu b/ggml/src/ggml-cuda/cpy.cu
+index f1f1bf2..2f0af8d 100644
 --- a/ggml/src/ggml-cuda/cpy.cu
 +++ b/ggml/src/ggml-cuda/cpy.cu
-@@ -202,6 +202,62 @@
+@@ -202,6 +202,62 @@ cudaStream_t stream) {
      ggml_cuda_kernel_launch(cpy_scalar_contiguous<src_t, dst_t>, launch_params, cx, cdst, ne);
  }
  
@@ -673,7 +913,7 @@ diff --git a/ggml/src/ggml-cuda/cpy.cu b/ggml/src/ggml-cuda/cpy.cu
  template<typename src_t, typename dst_t, bool transposed = false>
  static void ggml_cpy_scalar_cuda(
      const char * cx, char * cdst, const int64_t ne,
-@@ -513,7 +569,32 @@
+@@ -513,7 +569,32 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
                  (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
          }
      } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
@@ -708,9 +948,10 @@ diff --git a/ggml/src/ggml-cuda/cpy.cu b/ggml/src/ggml-cuda/cpy.cu
                  (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
          } else {
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 6e83727..6008a57 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -183,7 +183,7 @@
+@@ -183,7 +183,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
      }
  
      if constexpr (ncols2 <= 16) {
@@ -720,9 +961,79 @@ diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
              return;
          }
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index bbbb50b..d96d1a2 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
-@@ -2164,12 +2164,15 @@
+@@ -2144,6 +2144,68 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         return 2;
+     }
+ 
++    // Fused Bias + Snake: y = (x + bias) + sin(a*(x + bias))^2 * inv_b
++    // Pattern: add(x, bias[1,1,C]) -> mul -> sin -> sqr -> mul -> add
++    if (ggml_can_fuse_subgraph(cgraph, i,
++            { GGML_OP_ADD, GGML_OP_MUL, GGML_OP_SIN, GGML_OP_SQR, GGML_OP_MUL, GGML_OP_ADD },
++            { i + 5 })) {
++        const ggml_tensor * badd = cgraph->nodes[i];
++        const ggml_tensor * mul0 = cgraph->nodes[i + 1];
++        const ggml_tensor * sin1 = cgraph->nodes[i + 2];
++        const ggml_tensor * sqr  = cgraph->nodes[i + 3];
++        const ggml_tensor * mul1 = cgraph->nodes[i + 4];
++        ggml_tensor *       add  = cgraph->nodes[i + 5];
++
++        const ggml_tensor * x    = ggml_are_same_shape(badd, badd->src[0]) ? badd->src[0] : badd->src[1];
++        const ggml_tensor * bias = (x == badd->src[0]) ? badd->src[1] : badd->src[0];
++        const ggml_tensor * mx   = (mul0->src[0] == badd) ? mul0->src[0] : mul0->src[1];
++        const ggml_tensor * a    = (mul0->src[0] == badd) ? mul0->src[1] : mul0->src[0];
++        const ggml_tensor * inv_b = (mul1->src[0] == sqr) ? mul1->src[1] : mul1->src[0];
++        const ggml_tensor * x_in_add = (add->src[0] == mul1) ? add->src[1] : add->src[0];
++
++        const bool shape_ok = (mx == badd) && (x_in_add == badd) &&
++                              (x->ne[3] == 1) && (x->ne[2] > 1) && (x->ne[2] <= 65535) &&
++                              (bias->ne[0] == 1 && bias->ne[1] == 1 && bias->ne[2] == x->ne[2] && bias->ne[3] == 1) &&
++                              (a->ne[0] == x->ne[0] && a->ne[1] == 1 && a->ne[2] == 1 && a->ne[3] == 1) &&
++                              ggml_are_same_shape(a, inv_b) && ggml_are_same_shape(x, add);
++        const bool types_ok = (x->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32 &&
++                               badd->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 &&
++                               inv_b->type == GGML_TYPE_F32 && mul0->type == GGML_TYPE_F32 &&
++                               sin1->type == GGML_TYPE_F32 && sqr->type == GGML_TYPE_F32 &&
++                               mul1->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32);
++        const bool contig_ok = ggml_is_contiguous(x) && ggml_is_contiguous(bias) &&
++                               ggml_is_contiguous(a) && ggml_is_contiguous(inv_b) && ggml_is_contiguous(add);
++        if (shape_ok && types_ok && contig_ok) {
++            ggml_cuda_op_snake_bias_fused(*cuda_ctx, x, bias, a, inv_b, add);
++            return 5;
++        }
++    }
++
++    // Fused Residual Add + Channel Bias: dst = (src0 + src1) + bias[1,1,C]
++    // Pattern: add -> [reshape] -> add
++    for (int with_reshape = 1; with_reshape >= 0; --with_reshape) {
++        const bool matched = with_reshape
++            ? ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_RESHAPE, GGML_OP_ADD }, { i + 2 })
++            : ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_ADD }, { i + 1 });
++        if (!matched) continue;
++        const ggml_tensor * add0 = cgraph->nodes[i];
++        ggml_tensor *       add1 = cgraph->nodes[i + (with_reshape ? 2 : 1)];
++        if (add1->src[0] != add0 && add1->src[1] != add0) continue;
++        const ggml_tensor * bias = (add1->src[0] == add0) ? add1->src[1] : add1->src[0];
++        const ggml_tensor * s0   = add0->src[0];
++        const ggml_tensor * s1   = add0->src[1];
++        if (s0->type == GGML_TYPE_F32 && s1->type == GGML_TYPE_F32 &&
++            bias->type == GGML_TYPE_F32 && add0->type == GGML_TYPE_F32 && add1->type == GGML_TYPE_F32 &&
++            ggml_are_same_shape(s0, s1) && ggml_are_same_shape(s0, add1) &&
++            add1->ne[3] == 1 && add1->ne[2] <= 65535 &&
++            bias->ne[0] == 1 && bias->ne[1] == 1 && bias->ne[2] == add1->ne[2] && bias->ne[3] == 1 &&
++            s0->nb[0] == sizeof(float) && s1->nb[0] == sizeof(float) &&
++            add1->nb[0] == sizeof(float) && ggml_is_contiguous(bias)) {
++            ggml_cuda_op_add_bias_3d_f32(*cuda_ctx, s0, s1, bias, add1);
++            return with_reshape ? 2 : 1;
++        }
++    }
++
+     // Snake activation: y = x + sin(a*x)^2 * inv_b
+     // Naive 5-op decomposition emitted by frontends: mul -> sin -> sqr -> mul -> add
+     if (ggml_can_fuse_subgraph(cgraph, i,
+@@ -2164,12 +2226,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          // closure check: the trailing add must read the same x as the leading mul
          const ggml_tensor * x_in_add = (add->src[0] == mul1) ? add->src[1] : add->src[0];
  
@@ -745,9 +1056,10 @@ diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
          // x is in the supported whitelist and every chain intermediate shares
          // x's type. launch_snake reads a and inv_b as const float *, so they
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index 5260300..c08fa9a 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
-@@ -372,6 +372,130 @@
+@@ -372,6 +372,130 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
      };
  }
  
@@ -878,7 +1190,7 @@ diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_de
  static void ggml_cuda_op_gated_delta_net_impl(
          ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
      ggml_tensor * src_q     = dst->src[0];
-@@ -507,6 +631,19 @@
+@@ -507,6 +631,19 @@ static void ggml_cuda_op_gated_delta_net_impl(
          }
      }
  
@@ -899,9 +1211,10 @@ diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_de
          if (keep_rs) {
              GDN_LAUNCH(true, true, false);
 diff --git a/ggml/src/ggml-cuda/mmf.cuh b/ggml/src/ggml-cuda/mmf.cuh
+index 101c247..cd8ffcb 100644
 --- a/ggml/src/ggml-cuda/mmf.cuh
 +++ b/ggml/src/ggml-cuda/mmf.cuh
-@@ -569,6 +569,11 @@
+@@ -569,6 +569,11 @@ void mul_mat_f_cuda(
      int64_t nwarps_best     = 1;
      int64_t niter_best      = (ncols_x + warp_size*2 - 1) / (warp_size*2);
      int64_t max_block_size  = mmf_get_max_block_size(cc);
@@ -914,9 +1227,10 @@ diff --git a/ggml/src/ggml-cuda/mmf.cuh b/ggml/src/ggml-cuda/mmf.cuh
          const int64_t niter = (ncols_x + nwarps*warp_size*2 - 1) / (nwarps*warp_size*2);
          if (niter < niter_best) {
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index f8b03c9..8c82e55 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
-@@ -385,7 +385,7 @@
+@@ -385,7 +385,7 @@ static __global__ void mul_mat_vec_f(
                  }
              }
  
@@ -925,7 +1239,7 @@ diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
                  __syncthreads();
              }
          }
-@@ -476,6 +476,208 @@
+@@ -476,6 +476,208 @@ static void mul_mat_vec_f_switch_fusion(
  
  }
  
@@ -1134,7 +1448,7 @@ diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
  template <typename T, typename type_acc, int ncols_dst, bool is_multi_token_id = false, typename T_y = float>
  void launch_mul_mat_vec_f_cuda(
          const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
-@@ -497,6 +699,70 @@
+@@ -497,6 +699,70 @@ void launch_mul_mat_vec_f_cuda(
      const int device = ggml_cuda_get_device();
      const int warp_size = ggml_cuda_info().devices[device].warp_size;
  
@@ -1205,24 +1519,25 @@ diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
      int64_t block_size_best = warp_size;
      int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
      int64_t max_block_size  = 256;
-@@ -659,6 +925,13 @@
-                 (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
-                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
+@@ -661,6 +927,13 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
                   stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
-+                 nsamples_dst, ids_stride, stream);
-+            break;
+                  nsamples_dst, ids_stride, stream);
+             break;
 +        case 9:
 +            launch_mul_mat_vec_f_cuda<T, type_acc, 9>
 +                (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
 +                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
 +                 stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
-                  nsamples_dst, ids_stride, stream);
-             break;
++                 nsamples_dst, ids_stride, stream);
++            break;
          default:
+             GGML_ABORT("fatal error");
+     }
 diff --git a/ggml/src/ggml-cuda/snake.cu b/ggml/src/ggml-cuda/snake.cu
+index 384638c..40a79e1 100644
 --- a/ggml/src/ggml-cuda/snake.cu
 +++ b/ggml/src/ggml-cuda/snake.cu
-@@ -23,6 +23,52 @@
+@@ -23,6 +23,52 @@ static __global__ void snake_kernel(
      dst[idx] = ggml_cuda_cast<T>(xi + s * s * inv_b[c]);
  }
  
@@ -1275,7 +1590,7 @@ diff --git a/ggml/src/ggml-cuda/snake.cu b/ggml/src/ggml-cuda/snake.cu
  // Internal launcher with explicit x/a/inv_b/dst tensors.
  // Shared by the public op (reads dst->src) and the fusion path (explicit args).
  static void launch_snake(ggml_backend_cuda_context & ctx,
-@@ -32,6 +78,44 @@
+@@ -32,6 +78,44 @@ static void launch_snake(ggml_backend_cuda_context & ctx,
                           ggml_tensor *       dst) {
      const float * a_d     = (const float *)a->data;
      const float * inv_b_d = (const float *)inv_b->data;
@@ -1320,7 +1635,7 @@ diff --git a/ggml/src/ggml-cuda/snake.cu b/ggml/src/ggml-cuda/snake.cu
  
      const int   T = (int)x->ne[0];
      const int   C = (int)x->ne[1];
-@@ -41,8 +125,6 @@
+@@ -41,8 +125,6 @@ static void launch_snake(ggml_backend_cuda_context & ctx,
      const int block_size = 256;
      const int grid_size  = (total + block_size - 1) / block_size;
  
@@ -1329,10 +1644,118 @@ diff --git a/ggml/src/ggml-cuda/snake.cu b/ggml/src/ggml-cuda/snake.cu
      switch (x->type) {
          case GGML_TYPE_F32: {
              snake_kernel<<<grid_size, block_size, 0, stream>>>(
+@@ -70,3 +152,91 @@ void ggml_cuda_op_snake_fused(ggml_backend_cuda_context & ctx,
+                               ggml_tensor *       dst) {
+     launch_snake(ctx, x, a, inv_b, dst);
+ }
++
++static __global__ void snake_bias_axis0_f32_vec4(
++        const float4 * __restrict__ x,
++        const float  * __restrict__ bias,
++        const float4 * __restrict__ a,
++        const float4 * __restrict__ inv_b,
++        float4       * __restrict__ dst,
++        const int     ne0_4,
++        const int64_t ne1) {
++    const int i0 = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i0 >= ne0_4) return;
++    const int    c     = blockIdx.z;
++    const float  bc    = bias[c];
++    const float4 ai    = a[i0];
++    const float4 ibi   = inv_b[i0];
++    const size_t c_off = size_t(c) * size_t(ne1) * size_t(ne0_4);
++    for (int64_t t = blockIdx.y; t < ne1; t += gridDim.y) {
++        const size_t idx = c_off + size_t(t) * size_t(ne0_4) + i0;
++        const float4 xi  = x[idx];
++        const float  v0  = xi.x + bc;
++        const float  v1  = xi.y + bc;
++        const float  v2  = xi.z + bc;
++        const float  v3  = xi.w + bc;
++        const float  s0  = sinf(ai.x * v0);
++        const float  s1  = sinf(ai.y * v1);
++        const float  s2  = sinf(ai.z * v2);
++        const float  s3  = sinf(ai.w * v3);
++        dst[idx] = make_float4(
++            v0 + s0 * s0 * ibi.x,
++            v1 + s1 * s1 * ibi.y,
++            v2 + s2 * s2 * ibi.z,
++            v3 + s3 * s3 * ibi.w);
++    }
++}
++
++static __global__ void snake_bias_axis0_f32(
++        const float * __restrict__ x,
++        const float * __restrict__ bias,
++        const float * __restrict__ a,
++        const float * __restrict__ inv_b,
++        float       * __restrict__ dst,
++        const int     ne0,
++        const int64_t ne1) {
++    const int i0 = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i0 >= ne0) return;
++    const int    c     = blockIdx.z;
++    const float  bc    = bias[c];
++    const float  ai    = a[i0];
++    const float  ibi   = inv_b[i0];
++    const size_t c_off = size_t(c) * size_t(ne1) * size_t(ne0);
++    for (int64_t t = blockIdx.y; t < ne1; t += gridDim.y) {
++        const size_t idx = c_off + size_t(t) * size_t(ne0) + i0;
++        const float  v   = x[idx] + bc;
++        const float  s   = sinf(ai * v);
++        dst[idx]         = v + s * s * ibi;
++    }
++}
++
++void ggml_cuda_op_snake_bias_fused(ggml_backend_cuda_context & ctx,
++                                   const ggml_tensor * x,
++                                   const ggml_tensor * bias,
++                                   const ggml_tensor * a,
++                                   const ggml_tensor * inv_b,
++                                   ggml_tensor *       dst) {
++    const float * a_d     = (const float *) a->data;
++    const float * inv_b_d = (const float *) inv_b->data;
++    const float * bias_d  = (const float *) bias->data;
++    cudaStream_t  stream  = ctx.stream();
++    const int     ne0     = (int) x->ne[0];
++    const int64_t ne1     = x->ne[1];
++    const unsigned gz     = (unsigned) x->ne[2];
++    const unsigned gy     = (unsigned) (ne1 < 65535 ? ne1 : 65535);
++    if ((ne0 & 3) == 0 &&
++        (uintptr_t(x->data) & 15) == 0 && (uintptr_t(dst->data) & 15) == 0 &&
++        (uintptr_t(a_d) & 15) == 0 && (uintptr_t(inv_b_d) & 15) == 0) {
++        const int ne0_4 = ne0 >> 2;
++        const int bx    = ne0_4 < 256 ? ((ne0_4 + 31) & ~31) : 256;
++        const dim3 grid((unsigned) ((ne0_4 + bx - 1) / bx), gy, gz);
++        snake_bias_axis0_f32_vec4<<<grid, bx, 0, stream>>>(
++            (const float4 *) x->data, bias_d, (const float4 *) a_d, (const float4 *) inv_b_d,
++            (float4 *) dst->data, ne0_4, ne1);
++        return;
++    }
++    const int bx = ne0 < 256 ? ((ne0 + 31) & ~31) : 256;
++    const dim3 grid((unsigned) ((ne0 + bx - 1) / bx), gy, gz);
++    snake_bias_axis0_f32<<<grid, bx, 0, stream>>>(
++        (const float *) x->data, bias_d, a_d, inv_b_d, (float *) dst->data, ne0, ne1);
++}
+diff --git a/ggml/src/ggml-cuda/snake.cuh b/ggml/src/ggml-cuda/snake.cuh
+index 7f6f1cb..952daef 100644
+--- a/ggml/src/ggml-cuda/snake.cuh
++++ b/ggml/src/ggml-cuda/snake.cuh
+@@ -6,3 +6,10 @@ void ggml_cuda_op_snake_fused(ggml_backend_cuda_context & ctx,
+                               const ggml_tensor * a,
+                               const ggml_tensor * inv_b,
+                               ggml_tensor *       dst);
++
++void ggml_cuda_op_snake_bias_fused(ggml_backend_cuda_context & ctx,
++                                   const ggml_tensor * x,
++                                   const ggml_tensor * bias,
++                                   const ggml_tensor * a,
++                                   const ggml_tensor * inv_b,
++                                   ggml_tensor *       dst);
 diff --git a/ggml/src/ggml-cuda/upscale.cu b/ggml/src/ggml-cuda/upscale.cu
+index 6bdf3cd..43b0835 100644
 --- a/ggml/src/ggml-cuda/upscale.cu
 +++ b/ggml/src/ggml-cuda/upscale.cu
-@@ -215,12 +215,37 @@
+@@ -215,12 +215,37 @@ static __global__ void upscale_f32_bicubic(const float * x, float * dst,
      dst[index] = result;
  }
  
@@ -1371,7 +1794,7 @@ diff --git a/ggml/src/ggml-cuda/upscale.cu b/ggml/src/ggml-cuda/upscale.cu
      const int64_t num_blocks = (dst_size + CUDA_UPSCALE_BLOCK_SIZE - 1) / CUDA_UPSCALE_BLOCK_SIZE;
  
      upscale_f32<<<num_blocks, CUDA_UPSCALE_BLOCK_SIZE,0,stream>>>(x, dst, nb00, nb01, nb02, nb03, ne10, ne11, ne12, ne13, sf0, sf1, sf2, sf3);
-@@ -279,7 +304,32 @@
+@@ -279,7 +304,32 @@ void ggml_cuda_op_upscale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      }
  
      if (mode == GGML_SCALE_MODE_NEAREST) {
@@ -1406,9 +1829,10 @@ diff --git a/ggml/src/ggml-cuda/upscale.cu b/ggml/src/ggml-cuda/upscale.cu
          const bool antialias = (mode_flags & GGML_SCALE_FLAG_ANTIALIAS);
          upscale_f32_bilinear_cuda(src0_d, dst_d, src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
 diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..798dba1 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -1198,6 +1198,11 @@
+@@ -1198,6 +1198,11 @@ extern "C" {
      // Get the nextn embeddings for the ith token, mirroring llama_get_embeddings_ith()
      LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
  
@@ -1421,9 +1845,10 @@ diff --git a/include/llama.h b/include/llama.h
      LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
  
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 327e625..617e064 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -663,6 +663,7 @@
+@@ -663,6 +663,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
      { LLM_TENSOR_TOKEN_TYPES,                            "token_types" },
      { LLM_TENSOR_CLS,                                    "cls" },
      { LLM_TENSOR_CLS_OUT,                                "cls.output" },
@@ -1431,7 +1856,7 @@ diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
      { LLM_TENSOR_CLS_NORM,                               "cls.norm" },
      { LLM_TENSOR_DECISION_HIDDEN_NORM,                   "decision.hidden_norm" },
      { LLM_TENSOR_DECISION_PROJ_MEMORY,                   "decision.proj_memory" },
-@@ -987,6 +988,7 @@
+@@ -987,6 +988,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
      {LLM_TENSOR_OUTPUT,                     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
      {LLM_TENSOR_CLS,                        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
      {LLM_TENSOR_CLS_OUT,                    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
@@ -1440,9 +1865,10 @@ diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
      {LLM_TENSOR_DECISION_HIDDEN_NORM,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
      {LLM_TENSOR_DECISION_PROJ_MEMORY,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
 diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 54acd53..a66d0cc 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
-@@ -845,6 +845,7 @@
+@@ -845,6 +845,7 @@ enum llm_tensor {
      LLM_TENSOR_ENC_OUTPUT_NORM,
      LLM_TENSOR_CLS,
      LLM_TENSOR_CLS_OUT,
@@ -1451,9 +1877,10 @@ diff --git a/src/llama-arch.h b/src/llama-arch.h
      LLM_TENSOR_DECISION_HIDDEN_NORM,
      LLM_TENSOR_DECISION_PROJ_MEMORY,
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index aa0b930..ddfaeac 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1442,6 +1442,17 @@
+@@ -1442,6 +1442,17 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
      }
  }
  
@@ -1471,7 +1898,7 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
  void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
      LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
  
-@@ -1995,7 +2006,14 @@
+@@ -1995,7 +2006,14 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
          GGML_ASSERT(backend_res != nullptr);
          GGML_ASSERT(logits.data != nullptr);
  
@@ -1487,7 +1914,7 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
      }
  
      // extract embeddings
-@@ -2428,7 +2446,14 @@
+@@ -2428,7 +2446,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              if (n_outputs) {
                  GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                  GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
@@ -1503,7 +1930,7 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
              }
          }
  
-@@ -4741,6 +4766,15 @@
+@@ -4741,6 +4766,15 @@ bool llama_supports_embd_row(const llama_context * ctx) {
      return ctx->supports_embd_row();
  }
  
@@ -1520,9 +1947,10 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
      ctx->set_embeddings_layer_inp(lid, value);
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
+index 3e3921c..53c4beb 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -123,6 +123,7 @@
+@@ -123,6 +123,7 @@ struct llama_context {
      void set_embeddings (bool value);
      void set_embeddings_nextn(bool value, bool masked);
      void set_embeddings_layer_inp(uint32_t lid, bool enable);
@@ -1531,9 +1959,10 @@ diff --git a/src/llama-context.h b/src/llama-context.h
  
      // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index c71582a..231dc72 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -37,6 +37,9 @@
+@@ -37,6 +37,9 @@ struct llama_cparams {
      bool embeddings_nextn;        // also extract the hidden state before the final output norm
      bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
      bool causal_attn;
@@ -1544,9 +1973,10 @@ diff --git a/src/llama-cparams.h b/src/llama-cparams.h
      bool flash_attn;
      bool auto_fa;
 diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 508d055..e689fa6 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -970,6 +970,8 @@
+@@ -970,6 +970,8 @@ struct llm_graph_params {
              cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
              cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
              cparams.causal_attn             == other.cparams.causal_attn             &&
@@ -1555,7 +1985,7 @@ diff --git a/src/llama-graph.h b/src/llama-graph.h
              layer_inp_dev == other.layer_inp_dev &&
              layer_inp_src == other.layer_inp_src &&
              h_nextn_dev   == other.h_nextn_dev   &&
-@@ -982,6 +984,18 @@
+@@ -982,6 +984,18 @@ struct llm_graph_params {
      }
  };
  
@@ -1575,9 +2005,10 @@ diff --git a/src/llama-graph.h b/src/llama-graph.h
      llm_fused_op op;
      ggml_tensor * tensor;
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 808fb44..7614ab2 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -410,6 +410,9 @@
+@@ -410,6 +410,9 @@ namespace GGUFMeta {
          return get_arr(llm_kv(kid), result, required);
      }
  
@@ -1588,9 +2019,10 @@ diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
      template bool llama_model_loader::get_arr<std::array<int32_t, 512>>(enum llm_kv kid, std::array<int32_t, 512> & result, bool required);
      template bool llama_model_loader::get_arr<std::array<float, 3>>(enum llm_kv kid, std::array<float, 3> & result, bool required);
 diff --git a/src/llama-model.h b/src/llama-model.h
+index 62fbda6..c87861e 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -934,6 +934,18 @@
+@@ -934,6 +934,18 @@ struct llama_model {
      struct ggml_tensor * cls_norm  = nullptr;
      struct ggml_tensor * cls_norm_b = nullptr;
  
@@ -1610,6 +2042,7 @@ diff --git a/src/llama-model.h b/src/llama-model.h
      struct ggml_tensor * conv1d_b = nullptr;
  
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index d6b8d87..4c4cd33 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
 @@ -1,3 +1,4 @@
@@ -1617,7 +2050,7 @@ diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
  #include "models.h"
  
  #include "llama-impl.h"
-@@ -57,6 +58,10 @@
+@@ -57,6 +58,10 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
          throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
      }
  
@@ -1628,7 +2061,7 @@ diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
      hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
  
      std::string layers;
-@@ -560,6 +565,18 @@
+@@ -560,6 +565,18 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
  
  ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
      const auto [output, output_s] = get_lm_head(*this, model);
@@ -1648,9 +2081,10 @@ diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
  
      // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
 diff --git a/src/models/dspark.cpp b/src/models/dspark.cpp
+index 81ededc..158889c 100644
 --- a/src/models/dspark.cpp
 +++ b/src/models/dspark.cpp
-@@ -238,6 +238,17 @@
+@@ -238,6 +238,17 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
      ggml_tensor * w2 = model.dspark_markov_w2;
      GGML_ASSERT(w1 && w2 && "DSpark markov weights not loaded");
  
@@ -1668,7 +2102,7 @@ diff --git a/src/models/dspark.cpp b/src/models/dspark.cpp
      // confidence head is optional
      const bool has_conf = model.dspark_conf_proj != nullptr;
  
-@@ -351,7 +362,7 @@
+@@ -351,7 +362,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
      // TODO: without rnn_state the in-graph chain is greedy (argmax); sampling params affect only the final
      //       token pick, not the Markov conditioning path
      for (int64_t i = i_draft_beg; i < block_drafts; ++i) {
@@ -1677,7 +2111,7 @@ diff --git a/src/models/dspark.cpp b/src/models/dspark.cpp
          ggml_tensor * markov  = w1_prev;
  
          if (is_rnn) {
-@@ -379,7 +390,7 @@
+@@ -379,7 +390,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
              markov = ggml_tanh(ctx0, chunk(2));
          }
  
@@ -1686,7 +2120,7 @@ diff --git a/src/models/dspark.cpp b/src/models/dspark.cpp
          if (model.dspark_markov_w2_b) {
              bias = ggml_add(ctx0, bias, model.dspark_markov_w2_b);
          }
-@@ -438,6 +449,9 @@
+@@ -438,6 +449,9 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
      ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
      out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
      out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
@@ -1697,6 +2131,7 @@ diff --git a/src/models/dspark.cpp b/src/models/dspark.cpp
      if (has_conf) {
          ggml_tensor * conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 5b05fc6..1f3dd3c 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
 @@ -1,3 +1,5 @@
@@ -1705,7 +2140,7 @@ diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
  #include "models.h"
  #include "llama-memory-recurrent.h"
  
-@@ -22,6 +24,24 @@
+@@ -22,6 +24,24 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
          }
      }
  
@@ -1730,7 +2165,7 @@ diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
      switch (hparams.n_layer()) {
          case 24: type = hparams.n_embd == 1024 ? LLM_TYPE_0_8B : LLM_TYPE_2B; break;
          case 32: type = hparams.n_embd == 2560 ? LLM_TYPE_4B : LLM_TYPE_9B; break;
-@@ -47,6 +67,13 @@
+@@ -47,6 +67,13 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
      cls_out   = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), { n_embd, hparams.n_embd_out() }, TENSOR_NOT_REQUIRED);
      cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),   { hparams.n_embd_out() },         TENSOR_NOT_REQUIRED);
  
@@ -1744,7 +2179,7 @@ diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
      // if output is NULL, init from the input tok embed
      if (output == NULL) {
          output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
-@@ -127,6 +154,13 @@
+@@ -127,6 +154,13 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
      };
  
      for (int i = 0; i < n_layer; ++i) {
@@ -1758,7 +2193,7 @@ diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
          load_block_trunk(i, trunk_flags);
      }
      for (int i = n_layer; i < n_layer_all; ++i) {
-@@ -159,9 +193,43 @@
+@@ -159,9 +193,43 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
      ggml_tensor * inp_pos     = build_inp_pos();
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
@@ -1803,7 +2238,7 @@ diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
  
          ggml_tensor * inpSA = inpL;
  
-@@ -233,8 +301,14 @@
+@@ -233,8 +301,14 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
          ggml_build_forward_expand(gf, embd);
      }
  

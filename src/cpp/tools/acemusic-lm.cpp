@@ -299,6 +299,79 @@ static void distribution(const Engine &                   e,
     }
 }
 
+static void distribution_sparse(const Engine &                   e,
+                                const Recipe &                   r,
+                                const float *                    raw_logits,
+                                const float *                    cand_vals,
+                                const int *                      cand_ids,
+                                int                              n_cand,
+                                llama_token                      first,
+                                const std::vector<llama_token> & stage,
+                                Distribution &                   out) {
+    static thread_local std::vector<std::pair<llama_token, double>> pen_factors;
+    pen_factors.clear();
+    if (r.window > 0 && r.penalty != 1.0) {
+        const size_t from = stage.size() > (size_t) r.window ? stage.size() - r.window : 0;
+        for (size_t i = from; i < stage.size(); i++) {
+            const llama_token id = stage[i];
+            bool found = false;
+            for (const auto & entry : pen_factors) {
+                if (entry.first == id) { found = true; break; }
+            }
+            if (!found) {
+                const double factor = std::pow(r.penalty, (double) std::count(stage.begin() + from, stage.end(), id));
+                pen_factors.emplace_back(id, factor);
+            }
+        }
+    }
+    const int top_k = r.top_k > 0 ? r.top_k : e.n_vocab;
+    static thread_local std::vector<std::pair<float, llama_token>> heap;
+    heap.clear();
+    if ((int) heap.capacity() < top_k + 1) heap.reserve((size_t) top_k + 1);
+    float heap_min = -INFINITY;
+    auto offer_val = [&](llama_token id, float value) {
+        if ((int) heap.size() == top_k && value <= heap_min) return;
+        for (const auto & entry : pen_factors) {
+            if (entry.first == id) {
+                value = (float) (value < 0 ? value * entry.second : value / entry.second);
+                break;
+            }
+        }
+        if ((int) heap.size() < top_k) {
+            heap.emplace_back(value, id);
+            std::push_heap(heap.begin(), heap.end(), std::greater<>());
+            if ((int) heap.size() == top_k) heap_min = heap.front().first;
+        } else if (value > heap_min) {
+            std::pop_heap(heap.begin(), heap.end(), std::greater<>());
+            heap.back() = { value, id };
+            std::push_heap(heap.begin(), heap.end(), std::greater<>());
+            heap_min = heap.front().first;
+        }
+    };
+    for (int i = 0; i < n_cand; ++i) {
+        offer_val(first + cand_ids[i], cand_vals[i]);
+    }
+    for (llama_token id : r.stops) {
+        offer_val(id, raw_logits[id]);
+    }
+    std::sort(heap.begin(), heap.end(), std::greater<>());
+    out.clear();
+    double total = 0;
+    for (auto & entry : heap) {
+        out.push_back({ entry.second, std::exp(((double) entry.first - heap[0].first) / r.temperature) });
+        total += out.back().p;
+    }
+    double kept = 0;
+    size_t size = 0;
+    while (size < out.size() && kept < r.top_p * total) {
+        kept += out[size++].p;
+    }
+    out.resize(size);
+    for (auto & choice : out) {
+        choice.p /= kept;
+    }
+}
+
 static double probability(const Distribution & d, llama_token token) {
     for (auto & choice : d) {
         if (choice.token == token) {
@@ -451,6 +524,9 @@ static void prepare_speculative(Engine & e, const std::vector<llama_token> & ids
 extern "C" int           markov_gpu_init(int device_id, const uint16_t * h_w2_fp16, int count, int rank, int max_pos);
 extern "C" void          markov_gpu_upload_round(const float * const * logits_slices, int n_pos);
 extern "C" const float * markov_gpu_correct_pos(int pos, const float * change);
+extern "C" int           markov_gpu_correct_topk_pos(int pos, const float * change, int k_fetch,
+                                                     const float ** out_vals, const int ** out_ids,
+                                                     const float ** out_full);
 #endif
 
 struct MarkovHead {
@@ -674,15 +750,44 @@ static void sample_speculative(Engine & e, const Recipe & r, const std::vector<l
 #endif
         for (size_t j = 0; j < greedy.size(); j++) {
             const float * logits = llama_get_logits_ith(e.draft_context, (int32_t) j);
+            bool used_sparse = false;
             if (j > 0 && proposed[j - 1] != greedy[j - 1] && r.allow_first >= 0) {
-                for (llama_token id : r.stops) {
-                    corrected[id] = logits[id];
+#if defined(ACEMUSIC_MARKOV_GPU)
+                if (g_markov.gpu_ready && r.top_k > 0) {
+                    const int rank = g_markov.rank;
+                    alignas(32) float change[1024];
+                    alignas(32) float other[1024];
+                    ggml_fp16_to_fp32_row(g_markov.w1_fp16.data() + (size_t) proposed[j - 1] * rank, change, rank);
+                    ggml_fp16_to_fp32_row(g_markov.w1_fp16.data() + (size_t) greedy[j - 1]   * rank, other,  rank);
+                    for (int ri = 0; ri < rank; ++ri) change[ri] -= other[ri];
+                    const int k_fetch = r.top_k + (r.window > 0 && r.penalty != 1.0 ? r.window : 0);
+                    const float * c_vals = nullptr;
+                    const int   * c_ids  = nullptr;
+                    const float * c_full = nullptr;
+                    const int n_cand = markov_gpu_correct_topk_pos((int) j - 1, change, k_fetch, &c_vals, &c_ids, &c_full);
+                    if (n_cand > 0) {
+                        distribution_sparse(e, r, logits, c_vals, c_ids, n_cand, r.allow_first, seen, q[j]);
+                        used_sparse = true;
+                    } else if (n_cand < 0 && c_full) {
+                        for (llama_token id : r.stops) corrected[id] = logits[id];
+                        std::memcpy(corrected.data() + r.allow_first, c_full,
+                                    (size_t) (r.allow_last - r.allow_first + 1) * sizeof(float));
+                        logits = corrected.data();
+                    }
                 }
-                markov_correct(g_markov, logits, corrected.data(), r.allow_first, r.allow_last,
-                               proposed[j - 1], greedy[j - 1], (int) j - 1);
-                logits = corrected.data();
+#endif
+                if (!used_sparse && logits != corrected.data()) {
+                    for (llama_token id : r.stops) {
+                        corrected[id] = logits[id];
+                    }
+                    markov_correct(g_markov, logits, corrected.data(), r.allow_first, r.allow_last,
+                                   proposed[j - 1], greedy[j - 1], (int) j - 1);
+                    logits = corrected.data();
+                }
             }
-            distribution(e, r, logits, seen, q[j]);
+            if (!used_sparse) {
+                distribution(e, r, logits, seen, q[j]);
+            }
             proposed.push_back(pick(q[j], uniform(random)));
             seen.push_back(proposed.back());
         }
