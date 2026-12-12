@@ -718,6 +718,13 @@ class CompressedCheckpoints(unittest.TestCase):
         for rows in (1, 8, 219):
             x = torch.randn(rows, 2048, device=device, dtype=torch.bfloat16)
             fast = layer(x).float().reshape(-1)
+            if rows > 1 and torch.version.cuda and torch.cuda.get_device_capability(x.device) == (7, 0):
+                # Volta uses FP16 operands for INT8 dots. Check the scaled integer
+                # product itself as well as its cosine with the weight-only path.
+                q, xs = quant.quantize_rows(x)
+                dot = q.cpu().int() @ stored["weight"].int().T
+                expected = dot.to(device).float() * xs[:, None] * layer.scale[None, :]
+                self.assertTrue(torch.equal(fast, expected.to(layer.out_dtype).float().reshape(-1)))
             slow = torch.nn.functional.linear(x, reference).float().reshape(-1)
             cosine = torch.nn.functional.cosine_similarity(fast, slow, dim=0)
             # Int8 activations are the extra rounding this format makes: 8 bits over a row's
