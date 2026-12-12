@@ -33,16 +33,19 @@ Drop-in FP16/FP32 GGUF weights + tokenizers/configs: **[higa2515/ACE-Music-V1-Fl
 
 *Note: "100% bit-exact" applies strictly to comparisons against the earlier V100 `build-sm70` build, not against official upstream FP32/BF16 outputs. For DiT, `dit.h` aligns q/k normalization to the same `x * rsqrt(sum(x^2) + 1e-6)` formula as the MLX/PyTorch reference implementations; DiT SNR against the official MLX/PyTorch reference has not yet been re-measured on V100 (only comparison against `build-sm70` is measured above).*
 
-### Actual VRAM Usage (`acemusic serve`, FP16 Resident, `--draft-text 7 --draft-music 7`)
+### Actual VRAM Usage, ~10-Min Song & 16GB / 8GB Floor (`acemusic serve`, FP16)
 
-| Process | Resident VRAM |
-| --- | --- |
-| `acemusic-audio` (DiT + AudioDecoder) | `7,836 MiB` |
-| `acemusic-lm` (Target LM + Drafter + KV Cache + Markov GPU) | `7,600 MiB` |
-| `acemusic-lm --vocab-only` | `308 MiB` |
-| **Total Resident VRAM** | **`15,744 MiB` (~15.4 GiB)** |
+Measured on live `V100-PCIE-32GB` and `cudaMalloc`-clamped `PG500-216` (`build-sm70-new`):
 
-*V100 32GB / PG500-216 runs fully resident with ~16 GiB headroom; on V100 16GB, pass `--staged` for full FP16 precision or `--bits 8`. Note that `src/cpp/llama.patch` moves `LLM_TENSOR_LOOP` to `LLM_TENSOR_LAYER_OUTPUT`, keeping loop tensors such as `loop_initial [n_embd, n_ctx_train]` resident on the GPU (~96–192 MiB additional VRAM) to avoid per-token CPU-GPU synchronization.*
+| Configuration (`--backend cpp --lm-backend cpp --bits 16`) | Peak VRAM (Free Req.) | Measured Speed | Notes |
+| --- | --- | --- | --- |
+| **32GB Resident + `draft 7/7`** (9m 43.6s / `583.64 s` lyric song, `--duration 600`) | **`16,742 MiB` (`16.35 GiB`)** | **`155.28 s` compute (`3.76× RT`)** (`187.28 s` incl. FLAC) | Constant VRAM across entire ~10-min song (8m00s inst.: `104.45 s` compute / `4.60× RT`) |
+| **16GB Clamped: Resident + `draft 7/7`** | `16,656 MiB` (`16.27 GiB`) req. | **FAIL (OOM)** | Exceeds `16.00 GiB` by ~270 MiB at `decode` warmup |
+| **16GB Clamped: Resident + `draft 0/0`** *(16GB Streaming Sweet Spot)* | **`14,766 MiB` (`14.42 GiB`)** | **`11.37 s` wall / 30s (`3.3× RT`)** | Full FP16 streaming with ~1.6 GiB headroom (LM `158.5 tok/s`) |
+| **16GB Clamped: `--staged` + `draft 7/7`** *(16GB Long-Form / Headroom)* | **`8,756 MiB` (`8.55 GiB`)** | **`14.88 s` wall / 30s (`2.4× RT`)** | Stage-by-stage offload with ~7.5 GiB headroom (LM `218.6 tok/s`) |
+| **Minimum Floor (`--staged` + `draft 0/0`)** | **`8,090 MiB` (`7.90 GiB` net / `8.00 GiB` free)** | **`15.35 s` wall / 30s (`2.3× RT`)** | Hard floor (`7.75 GiB` OOMs in `acemusic-audio`); `draft 7/7` needs **`8.50 GiB`** |
+
+*Takeaway: **16 GB VRAM** is the practical sweet spot for lossless FP16 (use `--draft-text 0 --draft-music 0` for streaming at `14.42 GiB`, or `--staged --draft-text 7 --draft-music 7` at `8.55 GiB`); **`8.00 GiB` free** (`--staged --draft-text 0 --draft-music 0`) is the bare minimum floor with virtually zero headroom. Note that `src/cpp/llama.patch` moves `LLM_TENSOR_LOOP` to `LLM_TENSOR_LAYER_OUTPUT`, keeping loop tensors such as `loop_initial [n_embd, n_ctx_train]` resident on the GPU (~96–192 MiB additional VRAM) to avoid per-token CPU-GPU synchronization.*
 
 ### Quick Start (`sm_70`)
 
