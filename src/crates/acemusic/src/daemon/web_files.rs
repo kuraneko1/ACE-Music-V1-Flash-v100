@@ -1,7 +1,7 @@
 //! The web page's files, compiled into the program, and a version that changes when any of them does.
 
 /// Every file `static_file` serves.
-const STATIC_PATHS: [&str; 16] = [
+const STATIC_PATHS: [&str; 21] = [
     "/",
     "/app.js",
     "/stage-timeline.js",
@@ -18,6 +18,11 @@ const STATIC_PATHS: [&str; 16] = [
     "/prompts.js",
     "/abcjs.js",
     "/logo.jpg",
+    "/manifest.webmanifest",
+    "/sw.js",
+    "/icon-192.png",
+    "/icon-512.png",
+    "/apple-touch-icon.png",
 ];
 
 /// A name for the page files this program serves, sent with every reply. A page that was
@@ -104,6 +109,20 @@ pub(super) fn static_file(path: &str) -> Option<(&'static str, &'static [u8])> {
             include_bytes!("../../../../web/vendor/abcjs-basic-min.js"),
         ),
         "/logo.jpg" => ("image/jpeg", include_bytes!("../../../../web/logo.jpg")),
+        "/manifest.webmanifest" => (
+            "application/manifest+json; charset=utf-8",
+            include_bytes!("../../../../web/manifest.webmanifest"),
+        ),
+        "/sw.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../../../../web/sw.js"),
+        ),
+        "/icon-192.png" => ("image/png", include_bytes!("../../../../web/icon-192.png")),
+        "/icon-512.png" => ("image/png", include_bytes!("../../../../web/icon-512.png")),
+        "/apple-touch-icon.png" => (
+            "image/png",
+            include_bytes!("../../../../web/apple-touch-icon.png"),
+        ),
         _ => return None,
     })
 }

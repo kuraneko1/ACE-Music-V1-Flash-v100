@@ -691,3 +691,95 @@ body.score-expanded { overflow:hidden }
 /* Musical time, ABC and shell commands always read from left to right. */
 [dir="rtl"] select { background-position:left 15px center }
 [dir="rtl"] :is(.track, #seek-score, #timeline, pre, code) { direction:ltr }
+
+/* Mobile & PWA polish: preserve the default dark look while preventing mobile overflow,
+   iOS input auto-zoom, safe-area clipping, crushed tables/metadata, and off-screen popovers. */
+html,body { overflow-x:clip; -webkit-text-size-adjust:100% }
+button,a,summary,label,input,select { -webkit-tap-highlight-color:transparent }
+button,summary,.segment label,.switch,.cover-button { touch-action:manipulation }
+#seek,#seek-score { touch-action:none }
+
+@media (max-width:860px) {
+  .top {
+    padding:calc(10px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 6px calc(12px + env(safe-area-inset-left));
+    gap:8px 10px;
+  }
+  .brand strong { font-size:18px }
+  .edition { font-size:13px }
+  .top-right { flex-wrap:wrap; justify-content:flex-end; gap:6px; min-width:0; max-width:100%; white-space:normal }
+  .top-right button,.top-right select { height:34px; font-size:13px }
+  #language { width:auto; max-width:120px; padding:0 28px 0 10px !important; background-position:right 10px center }
+  .model-menu {
+    position:fixed; left:12px; right:12px; width:auto; max-width:none;
+    top:calc(58px + env(safe-area-inset-top)); z-index:40;
+  }
+  .shell {
+    padding:8px calc(8px + env(safe-area-inset-right)) 12px calc(8px + env(safe-area-inset-left));
+  }
+  .playbar {
+    border-top:1px solid var(--line);
+    padding:10px calc(14px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
+  }
+  #nudge {
+    left:12px; right:12px; width:auto;
+    bottom:calc(112px + env(safe-area-inset-bottom));
+  }
+  #page-update {
+    inset:calc(10px + env(safe-area-inset-top)) 12px auto;
+    width:auto; max-width:none; border-radius:16px;
+  }
+  /* Prevent iOS Safari auto-zoom on form focus while keeping visual proportions intact. */
+  input:not([type=checkbox]):not([type=range]),textarea,select { font-size:16px }
+  .top-right select,.download select,.history .section-head select,.library-filters select { font-size:14px }
+  .menu-items { max-width:calc(100vw - 24px) }
+  #score-panel.expanded {
+    padding:calc(14px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
+  }
+  #score-panel.expanded .score-area { height:calc(100dvh - 280px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) }
+  #score-panel.expanded #abc-source { min-height:calc(100dvh - 360px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) }
+}
+
+@media (max-width:640px) {
+  .segment,.tabs { max-width:100%; overflow-x:auto; scrollbar-width:none }
+  .segment::-webkit-scrollbar,.tabs::-webkit-scrollbar { display:none }
+  .segment span,.tabs button,.segment > button { white-space:nowrap }
+  #metadata { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px }
+  .history .section-head { flex-wrap:wrap; gap:8px }
+  .history .section-head select { max-width:100%; flex:1 1 130px }
+  .library-filters { gap:8px }
+  .library-filters select { flex:1 1 110px }
+  .sampling { display:block; overflow-x:auto; -webkit-overflow-scrolling:touch; table-layout:auto }
+  .sampling th:first-child { width:auto; min-width:56px }
+  .sampling td { min-width:66px }
+  .sampling input:not([type=checkbox]) { font-size:14px; min-width:60px }
+  .song-head { column-gap:12px }
+  #song-cover { width:72px; height:72px }
+  #song-title { font-size:18px }
+  .song-actions { gap:6px }
+  .song-head #change-cover { margin-left:0 }
+  .retake { grid-template-columns:1fr }
+  .lane,.axis { grid-template-columns:56px minmax(0,1fr) 46px; gap:8px }
+  #settings-dialog,#profile-dialog,#prompt-library,#cover-install {
+    width:calc(100vw - 16px); max-width:none;
+    max-height:calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    border-radius:20px;
+  }
+  #prompt-library { height:calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) }
+  #profile-dialog { padding:16px }
+  .sheet-head,.sheet-filters,#prompt-list { padding-left:14px; padding-right:14px }
+  #launch-manual { margin-left:0 }
+  #launch-manual .fields { grid-template-columns:1fr }
+  .settings-body { padding:16px }
+  .settings-foot { flex-wrap:wrap; gap:10px; padding:12px 16px }
+  .settings-foot .primary { width:100% }
+}
+
+@media (max-width:480px) {
+  .shell > section { padding:16px 14px; border-radius:20px }
+  .fields { gap:10px }
+  .actions { gap:6px }
+  .actions .primary { padding:0 14px }
+  .count .step { width:28px; height:28px }
+  #history-list[data-view=grid] { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px }
+  .song-open { padding:8px }
+}
