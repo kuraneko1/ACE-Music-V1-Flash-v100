@@ -624,14 +624,19 @@ fn serve_once(options: &ArgMatches) -> Result<i32> {
         .get_one::<u16>("port")
         .copied()
         .or_else(|| url::Url::parse(&address::from_environment()?).ok()?.port());
+    let bind_host = std::env::var("ACEMUSIC_BIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     let listener = match named {
-        Some(port) => std::net::TcpListener::bind(("127.0.0.1", port)).with_context(|| {
+        Some(port) => std::net::TcpListener::bind((bind_host.as_str(), port)).with_context(|| {
             format!("Port {port} is in use by another program or another ACE Music service")
         })?,
         None => {
             let mut bound = None;
             for port in address::DEFAULT_PORT..address::DEFAULT_PORT + address::PORT_SPAN {
-                match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                match std::net::TcpListener::bind((bind_host.as_str(), port)) {
                     Ok(listener) => {
                         bound = Some(listener);
                         break;
