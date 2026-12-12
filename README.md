@@ -1,3 +1,65 @@
+# ACE Music V1 Flash — NVIDIA Tesla V100 (`sm_70`) Fork
+
+[![V100 Guide](https://img.shields.io/badge/Docs-V100.md-blue)](V100.md)
+[![Hugging Face GGUF](https://img.shields.io/badge/Hugging%20Face-v100--GGUF-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/higa2515/ACE-Music-V1-Flash-v100-GGUF)
+[![Upstream](https://img.shields.io/badge/Upstream-ACE--Music--V1--Flash-111111)](https://github.com/ACE-Music/ACE-Music-V1-Flash)
+
+> **Honest Scope Notice — Volta (`sm_70`) Only**
+> This fork is **specifically built and tuned for NVIDIA Volta (`sm_70`: Tesla V100 32GB / 16GB and Tesla PG500-216)**, where the official upstream release (`54cc099`) crashes on DiT (`flash_attn_ext_f16` arch 700 unsupported) and runs AudioDecoder/LM slowly.
+> **It is NOT intended to speed up newer GPU generations (Turing `sm_75`, Ampere `sm_80`/`sm_86`, Ada `sm_89`, Hopper `sm_90`, or Blackwell `sm_100+`).** Newer GPUs already have native `BF16` and modern MMA FlashAttention in upstream — please use the official [ACE-Music/ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash) repository if you are not on Volta.
+
+### Pre-Converted Model (Non-Quantized FP16/FP32 GGUF)
+
+Drop-in FP16/FP32 GGUF weights + tokenizers/configs: **[higa2515/ACE-Music-V1-Flash-v100-GGUF](https://huggingface.co/higa2515/ACE-Music-V1-Flash-v100-GGUF)** (`11.54 GiB` GGUF total).
+
+- **Not quantization — and zero BF16 conversion overhead at inference**: This is **not** lossy integer/block quantization (`Q8_0` / `Q4_K_M`). Because Volta (`sm_70`) has no hardware `BF16` instructions or `BF16` Tensor Cores, running `BF16` weights directly would force slow software `FP32` fallback (or fail) on every inference step. Pre-converting the weights to `FP16/FP32` GGUF lets Volta's `FP16` Tensor Cores (`FP16` input + `FP32` accumulation) compute directly with **no runtime BF16→FP16 conversion**.
+- **Official model compatibility**: You can also use the official [ACE-Music/ACE-Music-V1-Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) safetensors directly — `acemusic --bits 16` converts them once on first launch to the exact same `F16/F32` GGUF format (identical inference speed afterward). Downloading `v100-GGUF` simply skips the initial ~12 GB safetensors download and one-time local conversion.
+
+### Key Changes from Upstream (`54cc099`)
+
+- **Volta `sm_70` CUDA/C++ Engine (`src/cpp/llama.patch`, `dit.h`, `audio-decoder.h`)**: Fixes the `sm_70` DiT FlashAttention crash, restores Volta FP16 Tensor Core GEMM paths, tunes CUDA kernels for V100 HBM2 bandwidth, and fixes a CUDA null-mask dereference in `fattn.cu` (`503f4dd`).
+- **Bit-Exact LM & AudioDecoder Optimizations (`d97f66e`)**: Adds GPU Sparse Top-K Markov head correction (`markov_gpu.cu`), GPU `argmax`/`concat`, and AudioDecoder `Bias+Snake` / `Residual Add+Bias` graph fusions (100% bit-exact vs. earlier V100 `build-sm70`).
+- **SheetSage2 V100 Patch (`patches/sheetsage2-v100.patch`)**: Volta FP16 auto-selection + CUDA Graph decoder (`23.8 s -> 6.0 s`, `4.0×` speedup, 100% bit-exact).
+- **WebUI PWA (`src/web/`)**: Adds web app manifest, service worker, and icons.
+
+### Speed Comparison & Mathematical Equivalence (V100 / PG500-216 `sm_70`, 30s FP16, `seed=42`, `--draft-text 7 --draft-music 7`)
+
+| Stage | Official Upstream (`54cc099`) | Earlier V100 (`build-sm70`) | Latest (`d97f66e`) | Generation Speed (Latest) | Speedup vs. Official | Mathematical Equivalence |
+| --- | --- | --- | --- | --- | --- | --- |
+| **LM** (187 Plan + 750 Music = 937 tok) | `9.911 s` (`95 tok/s`) | `4.068 s` (`230 tok/s`) | **`3.910 s`** | **`240 tok/s`** (Music: `~245 tok/s`) | **2.53×** (`-60.5%`) | vs. `build-sm70`: **100% bit-exact** (187/187 Plan, 750/750 Music) · vs. Official: Plan 187/187 & Metadata exact; Music diverges at frame `22` (FP16 Tensor Core rounding) |
+| **DiT** (`750` frames, 12 steps) | **Crashes** (`EXIT=134`, arch 700 error) | `0.796 s` (`37.7× RT`) | **`0.796 s`** | **`37.7× real-time`** (`942 frames/s`) | **Fixes `sm_70` crash** | vs. `build-sm70`: **100% bit-exact** (`max_abs = 0.0`) |
+| **AudioDecoder** (`48 kHz stereo 30s`) | `97.342 s` (`0.31× RT`) | `1.337 s` (`22.4× RT`) | **`1.284 s`** | **`23.4× real-time`** | **75.8×** (`-98.7%`) | vs. `build-sm70`: **100% bit-exact** (`max_abs = 0.0`) · vs. Official FP32: **`SNR 63.15 dB`**, **`cos = 0.99999976`** (`max_abs = 2.668e-03`) |
+| **Total (30 s song compute)** | **N/A** (`107.25 s+`, DiT crashes) | `6.201 s` (`4.8× RT`) | **`5.990 s`** | **`5.0× real-time`** | **>17.9×** (and actually runs on V100) | End-to-end 100% bit-exact vs. `build-sm70` |
+
+### Actual VRAM Usage (`acemusic serve`, FP16 Resident, `--draft-text 7 --draft-music 7`)
+
+| Process | Resident VRAM |
+| --- | --- |
+| `acemusic-audio` (DiT + AudioDecoder) | `7,836 MiB` |
+| `acemusic-lm` (Target LM + Drafter + KV Cache + Markov GPU) | `7,600 MiB` |
+| `acemusic-lm --vocab-only` | `308 MiB` |
+| **Total Resident VRAM** | **`15,744 MiB` (~15.4 GiB)** |
+
+*V100 32GB / PG500-216 runs fully resident with ~16 GiB headroom; on V100 16GB, pass `--staged` for full FP16 precision or `--bits 8`.*
+
+### Quick Start (`sm_70`)
+
+```bash
+# 1. Build for Volta (sm_70)
+cmake -S src/cpp -B src/cpp/build-sm70 -DCMAKE_BUILD_TYPE=Release   -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_CUDA_FA_ALL_QUANTS=OFF
+cmake --build src/cpp/build-sm70 -j$(nproc)
+
+# 2. Download pre-converted FP16/FP32 GGUF models
+hf download higa2515/ACE-Music-V1-Flash-v100-GGUF --local-dir ./models/ACE-Music-V1-Flash
+
+# 3. Serve
+ACEMUSIC_CPP_DIR=./src/cpp/build-sm70 ./target/release/acemusic serve   --backend cpp --lm-backend cpp --bits 16 --draft-text 7 --draft-music 7   --models ./models/ACE-Music-V1-Flash --out ./outputs --port 23765
+```
+
+For full technical details, tensor conversion breakdown, SheetSage2 patch instructions, and troubleshooting, see **[V100.md](V100.md)**.
+
+<!-- V100_FORK_HEADER_END -->
+
 <p align="center"><img src="docs/images/flash-logo.jpg" alt="ACE Music v1 Flash" width="160"></p>
 <h1 align="center">ACE Music V1 Flash</h1>
 <h3 align="center">Loop Is All You Need for SOTA Music Generation</h3>
