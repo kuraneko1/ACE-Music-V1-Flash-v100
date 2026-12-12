@@ -28,7 +28,7 @@ class Window:
     @property
     def stable_pcm_end(self) -> int:
         """Absolute sample boundary safe to publish before the next window arrives."""
-        stable_frames = self.end if self.final else max(0, self.end - (self.redo + 32))
+        stable_frames = self.end if self.final else max(0, self.end - CONTEXT)
         return stable_frames * SAMPLES_PER_FRAME
 
 

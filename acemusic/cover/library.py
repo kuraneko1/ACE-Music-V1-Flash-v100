@@ -2,7 +2,7 @@
 
 SheetSage2 (``m-a-p/SheetSage2``, CC BY-NC 4.0) is not part of this package. The user
 installs it into a folder of its own, with its own Python environment, and names that folder
-on the page. ``sheetsage2_runner.py`` then runs in that environment, one process per song, so
+on the page. ``sheetsage2_runner.py`` runs in a separate process in that environment, so
 its dependencies never meet this package's.
 """
 
@@ -56,19 +56,15 @@ def _idle_timeout_sec() -> float:
 
 def _gpu_vram_gib() -> float:
     """Total VRAM in GiB of the active CUDA device, or 0.0 if unavailable."""
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            return torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-    except Exception:
-        pass
+    # Do not create a CUDA context in the coordinator just to query worker memory.
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if vis is not None and vis.strip().lower() in ("", "-1", "none"):
+        return 0.0
     try:
         nvidia_smi = shutil.which("nvidia-smi")
         if nvidia_smi:
-            vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
             cmd = [nvidia_smi]
-            if vis and vis.lower() not in ("-1", "none"):
+            if vis:
                 first_id = vis.split(",")[0].strip()
                 if first_id:
                     cmd.extend(["--id", first_id])
@@ -262,7 +258,7 @@ class SheetSage2:
                     text = line.strip()
                     if text:
                         target.append(text)
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
         Thread(target=_drain_stderr, args=(proc.stderr, buf), daemon=True).start()
@@ -298,13 +294,16 @@ class SheetSage2:
                     raise RuntimeError("SheetSage2: " + " ".join(tail[-3:]) if tail else "SheetSage2 did not start")
                 try:
                     response = json.loads(line)
-                except json.JSONDecodeError:
+                    if not isinstance(response, dict) or not ("abc" in response or "error" in response):
+                        raise ValueError("invalid response")
+                except ValueError:
                     tail = list(self._worker_stderr)
                     self._stop_worker_locked()
                     if reused:
                         continue
-                    raise RuntimeError("SheetSage2: " + " ".join(tail[-3:]) if tail else f"SheetSage2: invalid response")
-                if response.get("error"):
+                    raise RuntimeError("SheetSage2: " + " ".join(tail[-3:]) if tail else "SheetSage2: invalid response")
+                if "error" in response:
+                    self._stop_worker_locked()
                     raise RuntimeError(f"SheetSage2: {response['error']}")
                 return response
         raise RuntimeError("SheetSage2 worker failed to respond")

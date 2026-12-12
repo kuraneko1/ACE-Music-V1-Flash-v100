@@ -719,7 +719,9 @@ class Executor:
         if op == "pcm":
             start, end = data["start"], data["end"]
             if data["track"]:
-                gain = self._cached_track_gain((str(recording), len(audio)), audio, track_gain)
+                stat = recording.stat() if len(audio) else None
+                key = (str(recording), len(audio), stat.st_ino, stat.st_mtime_ns) if stat else None
+                gain = self._cached_track_gain(key, audio, track_gain) if key else 1.0
                 samples = processed_range(audio, start, end, gain)
             else:
                 samples = audio[start:end]

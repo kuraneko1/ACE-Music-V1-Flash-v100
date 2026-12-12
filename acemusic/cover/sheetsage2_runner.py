@@ -60,6 +60,7 @@ def enable_musa():
         return
     try:
         import torch_musa  # noqa: F401
+
         os.environ.setdefault("TORCHADA_FORCE_CUDA_AVAILABLE", "1")
         import torchada  # noqa: F401
     except Exception:
@@ -132,9 +133,7 @@ def load_model(torch, AutoModel, checkpoint_dir: Path, encoder_dir: Path, is_mer
                 str(checkpoint_dir), trust_remote_code=True, torch_dtype=torch.float16, **extra
             )
         except TypeError:
-            model = AutoModel.from_pretrained(
-                str(checkpoint_dir), trust_remote_code=True, dtype=torch.float16, **extra
-            )
+            model = AutoModel.from_pretrained(str(checkpoint_dir), trust_remote_code=True, dtype=torch.float16, **extra)
         model = model.eval().to(device=device, dtype=torch.float16)
         install_dtype_guards(torch, model)
     else:
@@ -167,7 +166,9 @@ def autocast_context(torch, device: str, use_fp16: bool):
     return torch.cuda.amp.autocast(dtype=torch.float16)
 
 
-def transcribe_one(torch, model, device: str, use_fp16: bool, audio: Path, out: Path, melody_only: bool, load_seconds: float):
+def transcribe_one(
+    torch, model, device: str, use_fp16: bool, audio: Path, out: Path, melody_only: bool, load_seconds: float
+):
     """Run one transcription with safe FP16 autocast and automatic FP32 fallback on FP16 errors."""
     started = time.perf_counter()
     try:
@@ -197,14 +198,19 @@ def transcribe_one(torch, model, device: str, use_fp16: bool, audio: Path, out: 
     return result, use_fp16
 
 
-def serve_loop(torch, model, device: str, use_fp16: bool, initial_load_seconds: float, idle_timeout: float, protocol_out):
+def serve_loop(
+    torch, model, device: str, use_fp16: bool, initial_load_seconds: float, idle_timeout: float, protocol_out
+):
     """Serve JSON-line transcription requests on stdin/stdout until EOF or idle timeout."""
     lines: queue.Queue = queue.Queue()
 
     def _reader():
         try:
-            for raw in sys.stdin:
-                lines.put(raw)
+            # The reader can still be waiting when the idle timer fires. Keep it
+            # off Python's shared stdin buffer during interpreter shutdown.
+            with os.fdopen(os.dup(sys.stdin.fileno()), "r", encoding="utf-8") as pipe:
+                for raw in pipe:
+                    lines.put(raw)
         finally:
             lines.put(None)
 
@@ -222,14 +228,20 @@ def serve_loop(torch, model, device: str, use_fp16: bool, initial_load_seconds: 
             continue
         try:
             req = json.loads(raw)
-        except Exception as exc:
+        except json.JSONDecodeError as exc:
             protocol_out.write(json.dumps({"error": f"invalid request JSON: {exc}"}, ensure_ascii=False) + "\n")
+            protocol_out.flush()
+            continue
+        if not isinstance(req, dict):
+            protocol_out.write(json.dumps({"error": "expected a request object"}) + "\n")
             protocol_out.flush()
             continue
         if req.get("op") == "shutdown" or req.get("shutdown"):
             break
         if req.get("op") == "ping":
-            protocol_out.write(json.dumps({"ok": True, "device": device, "dtype": "float16" if use_fp16 else "float32"}) + "\n")
+            protocol_out.write(
+                json.dumps({"ok": True, "device": device, "dtype": "float16" if use_fp16 else "float32"}) + "\n"
+            )
             protocol_out.flush()
             continue
         try:
@@ -253,7 +265,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--check", action="store_true", help="check the installation without transcribing")
-    parser.add_argument("--serve", action="store_true", help="keep model loaded and serve JSON-line requests on stdin/stdout")
+    parser.add_argument(
+        "--serve", action="store_true", help="keep model loaded and serve JSON-line requests on stdin/stdout"
+    )
     parser.add_argument("--idle-timeout", type=float, default=None, help="idle timeout seconds in --serve mode")
     parser.add_argument("--audio", type=Path)
     parser.add_argument("--out", type=Path)
@@ -263,6 +277,9 @@ def main():
     checkpoint_name, checkpoint_dir, is_merged = resolve_checkpoint(args.root)
     encoder_dir = args.root / "MERT-v2-FullSong"
 
+    if args.serve:
+        # Imports may print diagnostics before the model is loaded.
+        protocol_out, sys.stdout = sys.stdout, sys.stderr
     enable_musa()
     import torch
     import transformers
@@ -288,8 +305,6 @@ def main():
             "python": sys.version.split()[0],
         }
     elif args.serve:
-        # Diagnostics go to stderr; stdout carries only JSON-line protocol responses.
-        protocol_out, sys.stdout = sys.stdout, sys.stderr
         device = device_name(torch)
         started = time.perf_counter()
         model, use_fp16 = load_model(torch, AutoModel, checkpoint_dir, encoder_dir, is_merged, device)
