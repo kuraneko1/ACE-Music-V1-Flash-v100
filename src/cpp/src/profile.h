@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-static void profile_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int top) {
+static bool profile_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int top) {
     using clock = std::chrono::steady_clock;
 
     struct Row {
@@ -63,7 +63,7 @@ static void profile_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph
 
     if (status != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "[profile] graph compute failed with status %d\n", (int) status);
-        return;
+        return false;
     }
 
     std::vector<std::pair<std::string, Row>> sorted(state.rows.begin(), state.rows.end());
@@ -73,4 +73,5 @@ static void profile_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph
         fprintf(stderr, "[profile] %7.1f ms  x%-3d %s\n", sorted[i].second.seconds * 1e3, sorted[i].second.count,
                 sorted[i].first.c_str());
     }
+    return state.nodes > 0;
 }

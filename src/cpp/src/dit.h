@@ -71,6 +71,7 @@ struct Dit {
     struct ggml_tensor *  in_positions, *in_reverse, *velocity;
 
     // Host staging buffers for async input upload and exact replay before --profile.
+    bool                  profile = false;
     std::vector<float>    in_wave, last_value, last_source, last_prompt, last_lyric;
     std::vector<int32_t>  in_positions_buf, in_reverse_buf, last_mask, last_marks, last_codes;
 
@@ -388,7 +389,8 @@ static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
 
     // The result holds the S output rows followed by the final state; the op divides the
     // query by sqrt(D) itself.
-    struct ggml_tensor * scan = ggml_gated_delta_net(ctx, q, k, v, decay, beta, m->zero_state, 1);
+    struct ggml_tensor * scan = ggml_gated_delta_net_ext(ctx, q, k, v, decay, beta, m->zero_state,
+                                                        nullptr, nullptr, nullptr, nullptr, false);
     struct ggml_tensor * out  = ggml_reshape_3d(ctx, ggml_view_2d(ctx, scan, D * H, S, scan->nb[1], 0), D, H, S);
 
     // RMS norm per head, then the SiLU gate of a separate projection.
@@ -631,27 +633,28 @@ static void dit_set_inputs_async(Dit * m, const DitCondition & c, const float * 
             m->in_reverse_buf[i]   = total - 1 - i;
         }
     }
-    // Preserve exact inputs from the last step so --profile can replay them safely.
-    m->last_value.assign(value, value + (size_t) c.frames * 128);
-    m->last_source = c.source;
-    m->last_mask   = c.mask;
-    m->last_marks  = c.marks;
-    m->last_codes  = c.codes;
-    m->last_prompt = c.prompt;
-    m->last_lyric  = c.lyric;
-
+    // Only the standalone profiler needs copies after the solver releases its inputs.
+    if (m->profile) {
+        m->last_value.assign(value, value + (size_t) c.frames * 128);
+        m->last_source = c.source;
+        m->last_mask   = c.mask;
+        m->last_marks  = c.marks;
+        m->last_codes  = c.codes;
+        m->last_prompt = c.prompt;
+        m->last_lyric  = c.lyric;
+    }
     // The allocator may reuse an input's memory after its last reader, so all are set again.
     auto set = [&](struct ggml_tensor * tensor, const void * data) {
         ggml_backend_t b = ggml_backend_sched_get_tensor_backend(m->sched, tensor);
         ggml_backend_tensor_set_async(b ? b : m->backends.backend, tensor, data, 0, ggml_nbytes(tensor));
     };
-    set(m->in_value, m->last_value.data());
-    set(m->in_source, m->last_source.data());
-    set(m->in_mask, m->last_mask.data());
-    set(m->in_marks, m->last_marks.data());
-    set(m->in_codes, m->last_codes.data());
-    set(m->in_prompt, m->last_prompt.data());
-    set(m->in_lyric, m->last_lyric.data());
+    set(m->in_value, value);
+    set(m->in_source, c.source.data());
+    set(m->in_mask, c.mask.data());
+    set(m->in_marks, c.marks.data());
+    set(m->in_codes, c.codes.data());
+    set(m->in_prompt, c.prompt.data());
+    set(m->in_lyric, c.lyric.data());
     set(m->in_time, m->in_wave.data());
     set(m->in_positions, m->in_positions_buf.data());
     set(m->in_reverse, m->in_reverse_buf.data());
@@ -676,7 +679,7 @@ static void dit_set_inputs(Dit * m) {
     set(m->in_time, m->in_wave.data());
     set(m->in_positions, m->in_positions_buf.data());
     set(m->in_reverse, m->in_reverse_buf.data());
-    ggml_backend_synchronize(m->backends.backend);
+    ggml_backend_sched_synchronize(m->sched);
 }
 
 // One backbone evaluation: `value` [frames, 128] at ODE time `time` -> velocity [frames, 128].
@@ -688,11 +691,11 @@ static void dit_velocity(Dit * m, const DitCondition & c, const float * value, f
     auto started = std::chrono::steady_clock::now();
 
     dit_set_inputs_async(m, c, value, time);
-    ggml_backend_sched_graph_compute_async(m->sched, m->graph);
+    GGML_ASSERT(ggml_backend_sched_graph_compute_async(m->sched, m->graph) == GGML_STATUS_SUCCESS);
     ggml_backend_t out_b = ggml_backend_sched_get_tensor_backend(m->sched, m->velocity);
     ggml_backend_tensor_get_async(out_b ? out_b : m->backends.backend,
                                   m->velocity, velocity, 0, ggml_nbytes(m->velocity));
-    ggml_backend_synchronize(m->backends.backend);
+    ggml_backend_sched_synchronize(m->sched);
     m->seconds_backbone += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     m->evaluations++;
 }

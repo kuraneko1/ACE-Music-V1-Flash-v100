@@ -347,7 +347,7 @@ static std::vector<float> audio_decoder_decode(AudioDecoder * m,
         ggml_backend_tensor_set_async(in_b ? in_b : m->backends.backend,
                                       m->input, latent + (size_t) job.start * m->latent_channels, 0,
                                       (size_t) job.frames * m->latent_channels * sizeof(float));
-        ggml_backend_sched_graph_compute_async(m->sched, m->graph);
+        GGML_ASSERT(ggml_backend_sched_graph_compute_async(m->sched, m->graph) == GGML_STATUS_SUCCESS);
         const size_t n_spec = (size_t) ggml_nelements(m->left);
         const int    n_stft = (int) m->left->ne[1];
         spec_l[buf].resize(n_spec);
@@ -358,7 +358,7 @@ static std::vector<float> audio_decoder_decode(AudioDecoder * m,
                                       m->left, spec_l[buf].data(), 0, ggml_nbytes(m->left));
         ggml_backend_tensor_get_async(right_b ? right_b : m->backends.backend,
                                       m->right, spec_r[buf].data(), 0, ggml_nbytes(m->right));
-        ggml_backend_synchronize(m->backends.backend);
+        ggml_backend_sched_synchronize(m->sched);
         auto computed = clock::now();
         m->seconds_graph += std::chrono::duration<double>(computed - started).count();
 

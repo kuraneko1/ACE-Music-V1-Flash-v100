@@ -33,27 +33,23 @@ struct TextCache {
     std::deque<std::pair<std::vector<int32_t>, std::vector<float>>> entries;
 };
 
-static const std::vector<float> & encode(Dit *                        dit,
-                                         const DitTower &             tower,
-                                         const ggml_fp16_t *          table,
-                                         TextCache &                  cache,
-                                         const std::vector<int32_t> & ids,
-                                         bool *                       hit) {
+// Put the encoded text at the back of the cache and report a cache hit.
+static bool encode(Dit * dit, const DitTower & tower, const ggml_fp16_t * table, TextCache & cache,
+                   std::vector<int32_t> ids) {
     for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
         if (it->first == ids) {
             auto entry = std::move(*it);
             cache.entries.erase(it);
             cache.entries.push_back(std::move(entry));
-            *hit = true;
-            return cache.entries.back().second;
+            return true;
         }
     }
-    *hit = false;
-    cache.entries.emplace_back(ids, dit_encode_text(dit, tower, table, ids.data(), (int) ids.size()));
+    auto rows = dit_encode_text(dit, tower, table, ids.data(), (int) ids.size());
+    cache.entries.emplace_back(std::move(ids), std::move(rows));
     if (cache.entries.size() > 8) {
         cache.entries.pop_front();
     }
-    return cache.entries.back().second;
+    return false;
 }
 
 int main(int argc, char ** argv) {
@@ -103,11 +99,8 @@ int main(int argc, char ** argv) {
                 in >> tokens;
             }
             in >> prompt_path >> lyric_path;
-            bool         prompt_hit, lyric_hit;
-            const auto & prompt =
-                encode(&dit, dit.prompt, dit.prompt_embed, prompts, npy_read_ints(prompt_path.c_str()), &prompt_hit);
-            const auto & lyric =
-                encode(&dit, dit.lyric, dit.lyric_embed, lyrics, npy_read_ints(lyric_path.c_str()), &lyric_hit);
+            const bool prompt_hit = encode(&dit, dit.prompt, dit.prompt_embed, prompts, npy_read_ints(prompt_path.c_str()));
+            const bool lyric_hit = encode(&dit, dit.lyric, dit.lyric_embed, lyrics, npy_read_ints(lyric_path.c_str()));
             const double condition_seconds = since(started);
             if (command == "condition") {
                 printf("ok %.6f %d %d\n", condition_seconds, (int) prompt_hit, (int) lyric_hit);
@@ -117,8 +110,8 @@ int main(int argc, char ** argv) {
                 in >> reference >> out >> request.seed >> request.redo >> request.steps >> request.sampler >>
                     full_context;
                 request.music_tokens      = npy_read_ints(tokens.c_str());
-                request.prompt            = prompt;
-                request.lyric             = lyric;
+                request.prompt            = prompts.entries.back().second;
+                request.lyric             = lyrics.entries.back().second;
                 request.reference         = npy_read(reference.c_str()).data;
                 request.full_context      = full_context != 0;
                 std::vector<float> latent = dit_generate(&dit, request);

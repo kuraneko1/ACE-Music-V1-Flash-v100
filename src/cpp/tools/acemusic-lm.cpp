@@ -154,20 +154,14 @@ static const float * decode_prompt(Engine & e, const std::vector<llama_token> & 
     }
     for (size_t start = shared; start < ids.size(); start += e.n_batch) {
         const size_t count = std::min(ids.size() - start, (size_t) e.n_batch);
-        llama_batch  batch = llama_batch_init((int) count, 0, 1);
+        common_batch batch(e.context);
         for (size_t i = 0; i < count; i++) {
-            batch.token[i]     = ids[start + i];
-            batch.pos[i]       = (llama_pos) (start + i);
-            batch.n_seq_id[i]  = 1;
-            batch.seq_id[i][0] = 0;
-            batch.logits[i]    = start + i + 1 == ids.size();
+            batch.add(ids[start + i], (llama_pos) (start + i), 0, start + i + 1 == ids.size());
         }
-        batch.n_tokens = (int) count;
-        if (llama_decode(e.context, batch) != 0) {
+        if (llama_process(e.context, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
             fprintf(stderr, "[LM] FATAL: decode failed at token %zu\n", start);
             exit(1);
         }
-        llama_batch_free(batch);
     }
     e.decoded = ids;
     e.exact   = true;
@@ -529,11 +523,12 @@ static void prepare_speculative(Engine & e, const std::vector<llama_token> & ids
 // token. When a proposal was sampled instead, the logits of the next position are corrected
 // here for the token actually proposed; only the rows of the stage's token range are needed.
 #if defined(ACEMUSIC_MARKOV_GPU)
+#include "markov-round.h"
 extern "C" int           markov_gpu_init(int device_id, const uint16_t * h_w2_fp16, int count, int rank, int max_pos,
                                          int * out_device);
 extern "C" int           markov_gpu_upload_round(int start_pos, const float * const * logits_slices, int n_pos);
 extern "C" const float * markov_gpu_correct_pos(int pos, const float * change);
-extern "C" int           markov_gpu_correct_topk_pos(int pos, const float * change, int k_fetch,
+extern "C" int           markov_gpu_correct_topk_pos(int pos, const float * device_logits, const float * change, int k_fetch,
                                                      const float ** out_vals, const int ** out_ids,
                                                      const float ** out_full);
 #endif
@@ -773,6 +768,62 @@ static void markov_correct(MarkovHead &  m,
 
 static MarkovHead g_markov;
 
+#if defined(ACEMUSIC_MARKOV_GPU)
+static bool draw_music_round(Engine & e, const Recipe & r, const llama_tokens & stage,
+                             const llama_tokens & greedy, std::mt19937_64 & random,
+                             llama_tokens & proposed, std::vector<Distribution> & q) {
+    if (r.allow_first < 0 || r.allow_last < r.allow_first || r.allow_last >= e.n_vocab ||
+        greedy.empty() || greedy.size() > markov_positions ||
+        r.top_k <= 0 || r.top_k > markov_top_k || r.window < 0 || r.window > markov_window ||
+        r.temperature <= 0 || r.top_p <= 0 || r.penalty < 1.0 ||
+        r.stops.size() > markov_stops || g_markov.rank != 256) return false;
+    for (auto id : greedy) {
+        if (id < r.allow_first || id > r.allow_last) return false;
+    }
+    for (auto id : r.stops) {
+        if (std::count(r.stops.begin(), r.stops.end(), id) != 1) return false;
+        if (id < 0 || id >= e.n_vocab || (id >= r.allow_first && id <= r.allow_last)) return false;
+    }
+    markov_ensure_range(g_markov, r.allow_first, r.allow_last);
+    if (!g_markov.gpu_ready) return false;
+    const int last = (int) greedy.size() - 1;
+    const float * row = llama_get_cuda_logits_ith(e.draft_context, last, g_markov.gpu_device);
+    if (!row) return false;
+
+    MarkovRound params = {};
+    params.first = r.allow_first;
+    params.top_k = r.top_k;
+    params.top_p = r.top_p;
+    params.temperature = r.temperature;
+    params.penalty = r.penalty;
+    params.window = r.window;
+    params.history_size = std::min((int) stage.size(), r.window);
+    params.stop_count = (int) r.stops.size();
+    std::copy(stage.end() - params.history_size, stage.end(), params.history);
+    std::copy(r.stops.begin(), r.stops.end(), params.stops);
+    std::copy(greedy.begin(), greedy.end(), params.greedy);
+    // Commit random state only after a successful round. The fallback reuses the same draws.
+    auto trial = random;
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    for (size_t j = 0; j < greedy.size(); ++j) params.points[j] = uniform(trial);
+    MarkovDraw draws[markov_positions];
+    const auto * w1 = g_markov.w1_fp16.data() + (size_t) r.allow_first * g_markov.rank;
+    const int rc = markov_gpu_draw(params, (int) greedy.size(), row - (size_t) last * e.n_vocab,
+                                   e.n_vocab, (const uint16_t *) w1, draws);
+    if (rc < 0) g_markov.gpu_ready = false;
+    if (rc <= 0) return false;
+    random = trial;
+    for (size_t j = 0; j < greedy.size(); ++j) {
+        proposed.push_back(draws[j].token);
+        q[j].clear();
+        for (int i = 0; i < draws[j].size; ++i) {
+            q[j].push_back({draws[j].ids[i], draws[j].probabilities[i]});
+        }
+    }
+    return true;
+}
+#endif
+
 // The sampling loop with a draft model; see the top of the file. A round, as in the MLX backend
 // (backend/mlx/sampled_round.py): the draft model proposes tokens drawn from its own
 // distributions q under the stage's rule; the target scores them in one pass; each proposal
@@ -799,10 +850,12 @@ static void sample_speculative(Engine & e, const Recipe & r, const std::vector<l
     Distribution              p;
     // what the round structure achieved, for the log: rounds, proposals and how many held
     int                       rounds = 0, proposals = 0, accepted = 0;
+    int                       device_rounds = 0;
     // wall time of each part of a round; the rest of the stage is Python-side work
     double                    draft_seconds = 0, decode_seconds = 0, sampling_seconds = 0, speculate_seconds = 0;
     double                    memory_seconds = 0;
     auto                      report         = [&] {
+        if (device_rounds) fprintf(stderr, "[LM] GPU proposal rounds: %d/%d\n", device_rounds, rounds);
         fprintf(stderr,
                                              "[LM] draft model: %d tokens in %d rounds, %d of %d proposals held; prefill %.2f s, "
                                                                           "draft %.2f s, decode %.2f s, speculate %.2f s, rollback %.2f s, sampling %.2f s\n",
@@ -845,20 +898,27 @@ static void sample_speculative(Engine & e, const Recipe & r, const std::vector<l
         const auto sampling_started = std::chrono::steady_clock::now();
 #if defined(ACEMUSIC_MARKOV_GPU)
         bool gpu_round_ok = true;
+        if (draw_music_round(e, r, stage, greedy, random, proposed, q)) ++device_rounds;
 #endif
-        for (size_t j = 0; j < greedy.size(); j++) {
+        for (size_t j = proposed.size(); j < greedy.size(); j++) {
             const float * logits = llama_get_logits_ith(e.draft_context, (int32_t) j);
             bool used_sparse = false;
             if (j > 0 && proposed[j - 1] != greedy[j - 1] && r.allow_first >= 0 && g_markov.rank > 0) {
 #if defined(ACEMUSIC_MARKOV_GPU)
                 bool pos_uploaded = false;
+                const float * device_logits = nullptr;
                 if (gpu_round_ok) {
                     markov_ensure_range(g_markov, r.allow_first, r.allow_last);
                     if (g_markov.gpu_ready) {
                         const int pos = (int) j - 1;
                         if (pos < 16) {
                             const float * slice = logits + r.allow_first;
-                            const int up_rc = markov_gpu_upload_round(pos, &slice, 1);
+                            // Keep the CPU row for stop logits and rejection sampling. The
+                            // correction kernel can read the original device row directly.
+                            if (r.top_k > 0 && r.penalty >= 1.0) {
+                                device_logits = llama_get_cuda_logits_ith(e.draft_context, (int32_t) j, g_markov.gpu_device);
+                            }
+                            const int up_rc = device_logits ? 1 : markov_gpu_upload_round(pos, &slice, 1);
                             if (up_rc > 0) {
                                 pos_uploaded = true;
                             } else {
@@ -872,7 +932,7 @@ static void sample_speculative(Engine & e, const Recipe & r, const std::vector<l
                         }
                     }
                 }
-                if (g_markov.gpu_ready && gpu_round_ok && pos_uploaded && r.top_k > 0) {
+                if (g_markov.gpu_ready && gpu_round_ok && pos_uploaded && r.top_k > 0 && r.penalty >= 1.0) {
                     const int rank = g_markov.rank;
                     static thread_local std::vector<float> change, other;
                     if ((int) change.size() < rank) {
@@ -895,7 +955,8 @@ static void sample_speculative(Engine & e, const Recipe & r, const std::vector<l
                     const float * c_vals = nullptr;
                     const int   * c_ids  = nullptr;
                     const float * c_full = nullptr;
-                    const int n_cand = markov_gpu_correct_topk_pos((int) j - 1, change.data(), k_fetch, &c_vals, &c_ids, &c_full);
+                    const int n_cand = markov_gpu_correct_topk_pos((int) j - 1, device_logits ? device_logits + r.allow_first : nullptr,
+                                                                  change.data(), k_fetch, &c_vals, &c_ids, &c_full);
                     if (n_cand > 0) {
                         distribution_sparse(e, r, logits, c_vals, c_ids, n_cand, r.allow_first, seen, q[j]);
                         used_sparse = true;

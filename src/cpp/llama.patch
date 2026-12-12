@@ -395,7 +395,7 @@ index 1262478..113333c 100644
 +
 +void ggml_cuda_op_add_bias_3d_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * bias, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index a06bb67..4559285 100644
+index a06bb67..d42eb01 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
 @@ -1464,7 +1464,7 @@ struct ggml_backend_cuda_context {
@@ -403,7 +403,7 @@ index a06bb67..4559285 100644
  #else
                  const int cc = ggml_cuda_info().devices[device].cc;
 -                cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
-+                cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_VOLTA) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
++                cublas_workspace_sizes[device] = (cc == GGML_CUDA_CC_VOLTA || cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
  #endif
              }
              CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
@@ -1103,7 +1103,7 @@ index f1f1bf2..0feb06a 100644
                  (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
          } else {
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index c9f212f..a36e8f0 100644
+index c9f212f..17cf6e8 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -1462,7 +1462,7 @@ void launch_fattn(
@@ -1111,7 +1111,7 @@ index c9f212f..a36e8f0 100644
      // The scan reads ncols1 mask rows per tile, including the last tile.
      const bool scan_mask = !has_bias && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
 -        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
-+        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 512 || Q->ne[3] > 1 || kv_rows);
++        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= (cc == GGML_CUDA_CC_VOLTA ? 512 : 1024) || Q->ne[3] > 1 || kv_rows);
      if (scan_mask) {
          const int64_t s31 = mask->nb[1] / sizeof(half2);
          const int64_t s33 = mask->nb[3] / sizeof(half2);
@@ -1167,14 +1167,15 @@ index 6e83727..6008a57 100644
              return;
          }
 diff --git a/ggml/src/ggml-cuda/fill.cu b/ggml/src/ggml-cuda/fill.cu
-index 739062c..01b1bb1 100644
+index 739062c..65a297b 100644
 --- a/ggml/src/ggml-cuda/fill.cu
 +++ b/ggml/src/ggml-cuda/fill.cu
-@@ -21,6 +21,11 @@ void ggml_cuda_op_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -21,6 +21,12 @@ void ggml_cuda_op_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      float value;
      memcpy(&value, dst->op_params, sizeof(float));
  
-+    if (value == 0.0f && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16)) {
++    if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA &&
++        dst->op_params[0] == 0 && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16)) {
 +        CUDA_CHECK(cudaMemsetAsync(dst_d, 0, ggml_nbytes(dst), stream));
 +        return;
 +    }
@@ -1317,14 +1318,18 @@ index bbbb50b..757ad57 100644
          // x is in the supported whitelist and every chain intermediate shares
          // x's type. launch_snake reads a and inv_b as const float *, so they
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index 5260300..8a868b8 100644
+index 5260300..da16041 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
-@@ -372,6 +372,130 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
+@@ -372,6 +372,134 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
      };
  }
  
-+static __global__ void __launch_bounds__(256, 2)
++// Four warps cover sixteen state columns, doubling the number of CTAs on Volta.
++static constexpr int GDN_VOLTA_COLS = 16;
++static constexpr int GDN_VOLTA_THREADS = GDN_VOLTA_COLS * 8;
++
++static __global__ void __launch_bounds__(GDN_VOLTA_THREADS, 2)
 +gated_delta_net_smem_f32_128(
 +        const float * __restrict__ q,
 +        const float * __restrict__ k,
@@ -1344,7 +1349,7 @@ index 5260300..8a868b8 100644
 +        const float scale) {
 +    constexpr int S_v           = 128;
 +    constexpr int CHUNK         = 16;
-+    constexpr int COLS_PER_CTA  = 32;
++    constexpr int COLS_PER_CTA  = GDN_VOLTA_COLS;
 +    constexpr int cols_per_warp = 4;
 +    constexpr int lanes_per_col = 8;
 +    constexpr int rows_per_lane = 16;
@@ -1389,15 +1394,15 @@ index 5260300..8a868b8 100644
 +
 +    for (int t0 = 0; t0 < n_tokens; t0 += CHUNK) {
 +        const int chunk_len = (t0 + CHUNK <= n_tokens) ? CHUNK : int(n_tokens - t0);
-+        for (int idx = tid; idx < chunk_len * S_v; idx += 256) {
++        for (int idx = tid; idx < chunk_len * S_v; idx += GDN_VOLTA_THREADS) {
 +            const int dt = idx >> 7;
 +            const int d  = idx & 127;
 +            s_q[dt][d] = q_base[(t0 + dt) * sq2 + d];
 +            s_k[dt][d] = k_base[(t0 + dt) * sq2 + d];
 +        }
-+        for (int idx = tid; idx < chunk_len * COLS_PER_CTA; idx += 256) {
-+            const int dt = idx >> 5;
-+            const int c  = idx & 31;
++        for (int idx = tid; idx < chunk_len * COLS_PER_CTA; idx += GDN_VOLTA_THREADS) {
++            const int dt = idx / COLS_PER_CTA;
++            const int c  = idx % COLS_PER_CTA;
 +            s_v[dt][c] = v_base[(t0 + dt) * sv2 + col_base + c];
 +        }
 +        if (tid < chunk_len) {
@@ -1451,7 +1456,7 @@ index 5260300..8a868b8 100644
  static void ggml_cuda_op_gated_delta_net_impl(
          ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
      ggml_tensor * src_q     = dst->src[0];
-@@ -507,6 +631,21 @@ static void ggml_cuda_op_gated_delta_net_impl(
+@@ -507,6 +635,21 @@ static void ggml_cuda_op_gated_delta_net_impl(
          }
      }
  
@@ -1461,8 +1466,8 @@ index 5260300..8a868b8 100644
 +        ggml_cuda_info().devices[ctx.device].warp_size == 32) {
 +        const uint3 neqk1_magic = init_fastdiv_values(uint32_t(neqk1));
 +        const uint3 rq3_magic   = init_fastdiv_values(uint32_t(rq3));
-+        const dim3  grid(unsigned(H), unsigned(n_seqs), 4);
-+        const dim3  block(32, 8, 1);
++        const dim3  grid(unsigned(H), unsigned(n_seqs), 128 / GDN_VOLTA_COLS);
++        const dim3  block(32, GDN_VOLTA_THREADS / 32, 1);
 +        gated_delta_net_smem_f32_128<<<grid, block, 0, stream>>>(
 +            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
 +            H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
@@ -1474,49 +1479,52 @@ index 5260300..8a868b8 100644
          if (keep_rs) {
              GDN_LAUNCH(true, true, false);
 diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
-index 09b7f02..5e70fb6 100644
+index 09b7f02..e782001 100644
 --- a/ggml/src/ggml-cuda/getrows.cu
 +++ b/ggml/src/ggml-cuda/getrows.cu
-@@ -258,8 +258,7 @@ static void get_rows_cuda_float(
-         constexpr int VEC = 16 / sizeof(dst_t);
+@@ -259,7 +259,7 @@ static void get_rows_cuda_float(
          const int64_t ne00v = ne00 / VEC;
          const int64_t vec_block_num_y = (ne00v + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
--        const bool enough_blocks = vec_block_num_y * ne10 * ne11 * ne12 >= 128;
+         const bool enough_blocks = vec_block_num_y * ne10 * ne11 * ne12 >= 128;
 -        const bool can_vec = VEC > 1 && enough_blocks &&
-+        const bool can_vec = VEC > 1 &&
++        const bool can_vec = VEC > 1 && (enough_blocks || ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) &&
              (ne00 % VEC == 0) &&
              (nb01 % 16 == 0) && (nb02 % 16 == 0) && (nb03 % 16 == 0) &&
              (nb1  % 16 == 0) && (nb2  % 16 == 0) && (nb3  % 16 == 0) &&
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index f2b3740..23b7c54 100644
+index f2b3740..b35e5ee 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -868,16 +868,16 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
+@@ -867,17 +867,18 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
+ 
  #ifdef USE_CUDA_GRAPH
  ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
-     // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
+-    // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
 -    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
 -        next_graph_eviction_time = time_now + 10'000'000;
-+    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 300'000'000) {
-+        next_graph_eviction_time = time_now + 300'000'000;
++    // The LM and audio workers alternate on Volta, leaving long gaps between graph uses.
++    const int64_t idle_us = ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_VOLTA ? 300'000'000 : 10'000'000;
++    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= idle_us) {
++        next_graph_eviction_time = time_now + idle_us;
      }
      last_graph_use_time = time_now;
  
 -    // Sweep every 5s during active use, evicting graphs unused for at least 10s.
-+    // Sweep every 5s during active use, evicting graphs unused for at least 300s.
++    // Sweep every 5s during active use, evicting graphs past their idle limit.
      if (time_now >= next_graph_eviction_time) {
          next_graph_eviction_time = time_now + 5'000'000;
          for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
 -            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
-+            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 300'000'000) {
++            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= idle_us) {
                  it = cuda_graphs.erase(it);
              } else {
                  ++it;
-@@ -3425,19 +3425,21 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3425,19 +3426,22 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
          const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
          const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
          if (graph_compatible) {
-+            const bool first_call         = graph->node_props.empty();
++            const bool first_call = ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_VOLTA &&
++                                    graph->node_props.empty() && cgraph->n_nodes > 1;
              const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
  
              if (!graph->warmup_complete) {
@@ -1538,12 +1546,14 @@ index f2b3740..23b7c54 100644
              } else {
                  // Post-warmup: normal CUDA graph operation
                  if (properties_changed) {
-@@ -3456,6 +3458,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3456,6 +3460,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
  #endif // USE_CUDA_GRAPH
  
      if (use_cuda_graph && cuda_graph_update_required) {
 +        // Ensure cuBLAS handle and workspace are initialized outside stream capture on Call 1
-+        (void) cuda_ctx->cublas_handle();
++        if (ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_VOLTA) {
++            (void) cuda_ctx->cublas_handle();
++        }
 +
          // Start CUDA graph capture
          {
@@ -2079,40 +2089,6 @@ index 7f6f1cb..952daef 100644
 +                                   const ggml_tensor * a,
 +                                   const ggml_tensor * inv_b,
 +                                   ggml_tensor *       dst);
-diff --git a/ggml/src/ggml-cuda/softmax.cu b/ggml/src/ggml-cuda/softmax.cu
-index 18929fc..624dddf 100644
---- a/ggml/src/ggml-cuda/softmax.cu
-+++ b/ggml/src/ggml-cuda/softmax.cu
-@@ -287,6 +287,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
-         tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
- 
-         // Divide dividend by global sum + store data
-+        const float inv_sum = 1.0f / tmp_expf;
-         for (int col = col_start; col < p.ncols;) {
- #pragma unroll
-             for (int i = 0; i < n_elem; i++) {
-@@ -297,7 +298,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
-             for (int i = 0; i < n_elem; i++) {
-                 const int idx = col + i * step_size;
-                 if (idx < p.ncols) {
--                    dst[idx] = local_vals[i] / tmp_expf;
-+                    dst[idx] = local_vals[i] * inv_sum;
-                 }
-             }
-             col += step_size * n_elem;
-diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index b3b6aa4..6dd53d1 100644
---- a/ggml/src/ggml-cuda/unary.cu
-+++ b/ggml/src/ggml-cuda/unary.cu
-@@ -111,7 +111,7 @@ static __device__ __forceinline__ float op_round(float x) {
- }
- 
- static __device__ __forceinline__ float op_trunc(float x) {
--    return trunc(x);
-+    return truncf(x);
- }
- 
- template <float (*op)(float), typename T>
 diff --git a/ggml/src/ggml-cuda/upscale.cu b/ggml/src/ggml-cuda/upscale.cu
 index 6bdf3cd..0b42a8a 100644
 --- a/ggml/src/ggml-cuda/upscale.cu
@@ -2194,13 +2170,17 @@ index 6bdf3cd..0b42a8a 100644
          const bool antialias = (mode_flags & GGML_SCALE_FLAG_ANTIALIAS);
          upscale_f32_bilinear_cuda(src0_d, dst_d, src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
 diff --git a/include/llama.h b/include/llama.h
-index 9cc17a8..798dba1 100644
+index 9cc17a8..7485450 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -1198,6 +1198,11 @@ extern "C" {
+@@ -1198,6 +1198,15 @@ extern "C" {
      // Get the nextn embeddings for the ith token, mirroring llama_get_embeddings_ith()
      LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
  
++    // Borrow a synchronized, unpermuted CUDA output row until the next context operation.
++    // Returns NULL for split batches, reordered rows and other backends.
++    LLAMA_API const float * llama_get_cuda_logits_ith(struct llama_context * ctx, int32_t i, int32_t device);
++
 +    // Score only the tokens [first, first + count) in the output head; the other logits are -inf.
 +    // count 0 restores the whole vocabulary. The head's rows outside the range are not read.
 +    LLAMA_API void llama_set_output_range(struct llama_context * ctx, int32_t first, int32_t count);
@@ -2242,7 +2222,7 @@ index 54acd53..a66d0cc 100644
      LLM_TENSOR_DECISION_HIDDEN_NORM,
      LLM_TENSOR_DECISION_PROJ_MEMORY,
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index aa0b930..155f4f8 100644
+index aa0b930..e62e77a 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1442,6 +1442,18 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
@@ -2264,7 +2244,15 @@ index aa0b930..155f4f8 100644
  void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
      LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
  
-@@ -1995,7 +2007,14 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+@@ -1893,6 +1905,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ }
+ 
+ int llama_context::encode(const llama_batch_ext & batch_inp) {
++    cuda_logits = nullptr;
+     if (batch_inp.tokens.empty()) {
+         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
+         return -1;
+@@ -1995,7 +2008,14 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
          GGML_ASSERT(backend_res != nullptr);
          GGML_ASSERT(logits.data != nullptr);
  
@@ -2280,7 +2268,15 @@ index aa0b930..155f4f8 100644
      }
  
      // extract embeddings
-@@ -2322,9 +2341,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2145,6 +2165,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+ }
+ 
+ int llama_context::decode(const llama_batch_ext & batch_inp) {
++    cuda_logits = nullptr;
+     if (!memory) {
+         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+         return encode(batch_inp);
+@@ -2322,9 +2343,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      if (inject_src) {
          inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
          if (inject_backend) {
@@ -2297,7 +2293,7 @@ index aa0b930..155f4f8 100644
          } else {
              inject_src->synchronize();
          }
-@@ -2340,7 +2363,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2340,7 +2365,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      if (state_src) {
          state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
          if (state_src->ev_h_nextn_written_recorded) {
@@ -2310,7 +2306,24 @@ index aa0b930..155f4f8 100644
          } else {
              state_src->synchronize();
          }
-@@ -2428,7 +2455,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2423,12 +2452,31 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             GGML_ASSERT(backend_res != nullptr);
+             GGML_ASSERT(logits.data != nullptr);
+ 
++            // The DSpark graph is still live while its caller corrects proposals. Expose only
++            // a single dense output batch, never scratch storage from an earlier split.
++            if (n_outputs == n_outputs_all && t_logits->ne[0] == n_vocab &&
++                t_logits->ne[1] == n_outputs && t_logits->type == GGML_TYPE_F32 &&
++                ggml_is_contiguous(t_logits) && t_logits->buffer && !ggml_backend_buffer_is_host(t_logits->buffer)) {
++                const char * name = ggml_backend_name(backend_res);
++                if (std::strncmp(name, "CUDA", 4) == 0 && name[4] >= '0' && name[4] <= '9') {
++                    cuda_logits = static_cast<const float *>(t_logits->data);
++                    cuda_logits_device = std::atoi(name + 4);
++                }
++            }
++
+             float * logits_out = logits.data + n_outputs_prev*n_vocab;
+ 
              if (n_outputs) {
                  GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                  GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
@@ -2326,7 +2339,17 @@ index aa0b930..155f4f8 100644
              }
          }
  
-@@ -2646,6 +2680,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2582,6 +2630,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         // make the outputs have the same order they had in the user-provided batch
+         // note: this is mostly relevant for recurrent models atm
++        if (!sorted_output) {
++            cuda_logits = nullptr;
++        }
+         if (!sorted_output && n_outputs > 1) {
+             GGML_ASSERT((size_t) n_outputs == out_ids.size());
+ 
+@@ -2646,6 +2697,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
      size_t backend_token_count = 0;
      size_t embd_layer_inp_float_count = 0;
  
@@ -2335,7 +2358,7 @@ index aa0b930..155f4f8 100644
      logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
      embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
      embd_nextn.size = has_embd_nextn ? n_embd_out*n_outputs_max  : 0;
-@@ -2681,7 +2717,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2681,7 +2734,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
  
      // alloc only when more than the current capacity is required
      // TODO: also consider shrinking the buffer
@@ -2345,7 +2368,7 @@ index aa0b930..155f4f8 100644
          if (buf_output) {
  #ifndef NDEBUG
              // This doesn't happen often, but may be annoying in some cases (like the HellaSwag benchmark)
-@@ -2720,6 +2757,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2720,6 +2774,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
      uint8_t * base = (uint8_t *) output_base;
  
      logits = has_logits ? buffer_view<float>{output_base, logits.size} : buffer_view<float>{nullptr, 0};
@@ -2358,10 +2381,22 @@ index aa0b930..155f4f8 100644
      offset += logits.size * sizeof(float);
  
      embd = has_embd ? buffer_view<float>{(float *) (base + offset), embd.size} : buffer_view<float>{nullptr, 0};
-@@ -4741,6 +4784,15 @@ bool llama_supports_embd_row(const llama_context * ctx) {
+@@ -4741,6 +4801,27 @@ bool llama_supports_embd_row(const llama_context * ctx) {
      return ctx->supports_embd_row();
  }
  
++const float * llama_get_cuda_logits_ith(llama_context * ctx, int32_t i, int32_t device) {
++    return ctx->get_cuda_logits_ith(i, device);
++}
++
++const float * llama_context::get_cuda_logits_ith(int32_t i, int32_t device) {
++    if (!cuda_logits || device != cuda_logits_device || i < 0 || (uint32_t) i >= n_outputs) {
++        return nullptr;
++    }
++    synchronize();
++    return cuda_logits + (size_t) i * model.vocab.n_tokens();
++}
++
 +void llama_set_output_range(llama_context * ctx, int32_t first, int32_t count) {
 +    ctx->set_output_range(first, count);
 +}
@@ -2375,10 +2410,18 @@ index aa0b930..155f4f8 100644
      ctx->set_embeddings_layer_inp(lid, value);
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 3e3921c..53c4beb 100644
+index 3e3921c..c4111c7 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -123,6 +123,7 @@ struct llama_context {
+@@ -82,6 +82,7 @@ struct llama_context {
+     enum llama_pooling_type pooling_type() const;
+ 
+     float * get_logits();
++    const float * get_cuda_logits_ith(int32_t i, int32_t device);
+     float * get_logits_ith(int32_t i);
+ 
+     float * get_embeddings();
+@@ -123,6 +124,7 @@ struct llama_context {
      void set_embeddings (bool value);
      void set_embeddings_nextn(bool value, bool masked);
      void set_embeddings_layer_inp(uint32_t lid, bool enable);
@@ -2386,6 +2429,15 @@ index 3e3921c..53c4beb 100644
      void set_embeddings_layer_inp_dev(bool value);
  
      // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+@@ -390,6 +392,8 @@ private:
+     std::unique_ptr<llama_batch_allocr> balloc;
+ 
+     uint32_t n_input_tensors = 0; // number of tensors marked as input during the last graph reserve
++    const float * cuda_logits = nullptr;
++    int32_t cuda_logits_device = -1;
+     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
+ 
+     std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
 index c71582a..231dc72 100644
 --- a/src/llama-cparams.h
