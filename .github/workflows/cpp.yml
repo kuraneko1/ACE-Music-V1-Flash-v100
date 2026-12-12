@@ -41,7 +41,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       has_work: ${{ steps.plan.outputs.has_work }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
       - name: Check package tooling without compiling
@@ -69,15 +69,15 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - name: Install what the packaging step imports
         run: python -m pip install --quiet "loguru>=0.7"
       - name: Restore verified binaries and vocabulary for these exact inputs
         id: native
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           key: cpp-runtime-v1-${{ matrix.package }}-${{ matrix.key }}
           path: |
@@ -121,7 +121,7 @@ jobs:
           # The project notice can change independently of the compiled workers.
           cp src/cpp/src/acestep.cpp.LICENSE cpp-stage/licenses/
           PYTHONPATH=src python -m tools.package_cpp_backend --stage cpp-stage --name "acemusic-cpp-$PACKAGE" --vocab cpp-vocab.gguf
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: acemusic-cpp-${{ matrix.package }}
           path: dist/acemusic-cpp-*
@@ -134,7 +134,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v6
         with:
           pattern: acemusic-cpp-*
           merge-multiple: true
