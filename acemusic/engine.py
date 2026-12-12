@@ -179,6 +179,8 @@ class Executor:
         self.thread = None
         self.lock = Lock()
         self.media_lock = Lock()
+        self._track_gain_lock = Lock()
+        self._track_gain_cache = {}
         self.warmup_started = perf_counter()
         self.warmup_finished = None
         self.info = {
@@ -648,6 +650,18 @@ class Executor:
             result["restore_error"] = "Could not restore the resident models; check the service log"
         return result
 
+    def _cached_track_gain(self, key, audio, compute_gain):
+        with self._track_gain_lock:
+            gain = self._track_gain_cache.get(key)
+        if gain is not None:
+            return gain
+        gain = compute_gain(audio)
+        with self._track_gain_lock:
+            if len(self._track_gain_cache) >= 64:
+                self._track_gain_cache.pop(next(iter(self._track_gain_cache)))
+            self._track_gain_cache[key] = gain
+        return gain
+
     def media(self, op, data):
         # These are computations over Rust-selected files, with no library/settings writes.
         from .audio_output import (
@@ -682,6 +696,10 @@ class Executor:
                 lyrics=tags["lyrics"][: 4096 - len(tags["caption"][:4096])],
             )
             audio.astype("<f4").tofile(directory / "audio.f32")
+            recording_key = str(directory / "audio.f32")
+            with self._track_gain_lock:
+                for key in [k for k in self._track_gain_cache if k[0] == recording_key]:
+                    del self._track_gain_cache[key]
             return {
                 "options": options,
                 "samples": len(audio),
@@ -697,7 +715,11 @@ class Executor:
             return {"file": path.name}
         if op == "pcm":
             start, end = data["start"], data["end"]
-            samples = processed_range(audio, start, end, track_gain(audio)) if data["track"] else audio[start:end]
+            if data["track"]:
+                gain = self._cached_track_gain((str(recording), len(audio)), audio, track_gain)
+                samples = processed_range(audio, start, end, gain)
+            else:
+                samples = audio[start:end]
             path = directory / data["file"]
             samples.astype("<f4").tofile(path)
             return {"file": path.name}

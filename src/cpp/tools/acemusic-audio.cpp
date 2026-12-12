@@ -41,7 +41,7 @@ static const std::vector<float> & encode(Dit *                        dit,
                                          bool *                       hit) {
     for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
         if (it->first == ids) {
-            auto entry = *it;
+            auto entry = std::move(*it);
             cache.entries.erase(it);
             cache.entries.push_back(std::move(entry));
             *hit = true;

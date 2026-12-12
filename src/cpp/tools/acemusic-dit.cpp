@@ -101,6 +101,7 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "[DiT] %lld frames, %d evaluations: conditions %.3f s, solver %.3f s (%.3f s per evaluation)\n",
             (long long) frames, dit.evaluations, condition_seconds, seconds, dit.seconds_backbone / dit.evaluations);
     if (profile) {
+        dit_set_inputs(&dit);
         profile_graph(dit.sched, dit.graph, 40);
     }
     dit_free(&dit);

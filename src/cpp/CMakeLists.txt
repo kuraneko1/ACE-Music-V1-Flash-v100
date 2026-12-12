@@ -162,6 +162,9 @@ foreach(tool acemusic-audio acemusic-dit acemusic-decode)
     target_include_directories(${tool} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(${tool} SYSTEM PRIVATE ${llama_SOURCE_DIR}/ggml/include ${llama_SOURCE_DIR}/ggml/src)
     target_link_libraries(${tool} PRIVATE ggml Threads::Threads)
+    if(NOT MSVC AND GGML_NATIVE AND NOT APPLE)
+        target_compile_options(${tool} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-march=native>)
+    endif()
 endforeach()
 
 # Release packages link llama and ggml statically. Install just the worker programs

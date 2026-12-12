@@ -887,7 +887,16 @@ static void sample_speculative(Engine & e, const Recipe & r, const std::vector<l
                     ggml_fp16_to_fp32_row(g_markov.w1_fp16.data() + (size_t) proposed[j - 1] * rank, change.data(), rank);
                     ggml_fp16_to_fp32_row(g_markov.w1_fp16.data() + (size_t) greedy[j - 1]   * rank, other.data(),  rank);
                     for (int ri = 0; ri < rank; ++ri) change[ri] -= other[ri];
-                    const int k_fetch = r.top_k + (r.window > 0 && r.penalty != 1.0 ? r.window : 0);
+                    int n_pen = 0;
+                    if (r.window > 0 && r.penalty != 1.0 && !seen.empty()) {
+                        const size_t from = seen.size() > (size_t) r.window ? seen.size() - (size_t) r.window : 0;
+                        static thread_local std::vector<llama_token> uniq;
+                        uniq.assign(seen.begin() + from, seen.end());
+                        std::sort(uniq.begin(), uniq.end());
+                        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+                        n_pen = (int) uniq.size();
+                    }
+                    const int k_fetch = r.top_k + n_pen;
                     const float * c_vals = nullptr;
                     const int   * c_ids  = nullptr;
                     const float * c_full = nullptr;
@@ -1096,6 +1105,9 @@ int main(int argc, char ** argv) {
             gpu_device = atoi(argv[++i]);
         }
     }
+    if (vocab_only) {
+        gpu_layers = 0;
+    }
     g_markov.gpu_device = gpu_device;
     // A drafter must match the target depth and injection declared in its metadata.
     bool ortho = false;
@@ -1219,9 +1231,15 @@ int main(int argc, char ** argv) {
         llama_model_params mparams = llama_model_default_params();
         mparams.vocab_only         = vocab_only;
         mparams.n_gpu_layers       = gpu_layers;
+        ggml_backend_dev_t cpu_devices[2] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
+        if (vocab_only) {
+            mparams.devices = cpu_devices;
+        }
         // A vocabulary-only load builds no context, so no thread count is used.
         report_direct(model_path, drafter_path, context, gpu_layers, vocab_only, e.n_batch, vocab_only ? -1 : threads);
-        report_devices();
+        if (!vocab_only) {
+            report_devices();
+        }
         report_model_params("target", mparams);
         e.model = llama_model_load_from_file(model_path.c_str(), mparams);
         if (!e.model) {

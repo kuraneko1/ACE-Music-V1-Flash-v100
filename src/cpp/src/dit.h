@@ -70,6 +70,10 @@ struct Dit {
     struct ggml_tensor *  in_value, *in_source, *in_mask, *in_marks, *in_codes, *in_prompt, *in_lyric, *in_time;
     struct ggml_tensor *  in_positions, *in_reverse, *velocity;
 
+    // Host staging buffers for async input upload and exact replay before --profile.
+    std::vector<float>    in_wave, last_value, last_source, last_prompt, last_lyric;
+    std::vector<int32_t>  in_positions_buf, in_reverse_buf, last_mask, last_marks, last_codes;
+
     double seconds_backbone;  // time spent in backbone evaluations since load
     int    evaluations;
 };
@@ -459,11 +463,13 @@ static std::vector<float> dit_encode_text_once(Dit *               m,
     std::vector<float>       rows((size_t) n * t.hidden);
     std::vector<int32_t>     order(n);
     std::vector<ggml_fp16_t> causal((size_t) n * n);
+    const ggml_fp16_t        fp16_zero   = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t        fp16_neginf = ggml_fp32_to_fp16(-INFINITY);
     for (int i = 0; i < n; i++) {
         ggml_fp16_to_fp32_row(table + (size_t) ids[i] * t.hidden, rows.data() + (size_t) i * t.hidden, t.hidden);
         order[i] = i;
         for (int j = 0; j < n; j++) {
-            causal[(size_t) i * n + j] = ggml_fp32_to_fp16(j <= i ? 0.0f : -INFINITY);  // query i, key j
+            causal[(size_t) i * n + j] = j <= i ? fp16_zero : fp16_neginf;  // query i, key j
         }
     }
     ggml_backend_tensor_set(tokens, rows.data(), 0, rows.size() * sizeof(float));
@@ -481,24 +487,16 @@ static std::vector<float> dit_encode_text(Dit *               m,
                                           const ggml_fp16_t * table,
                                           const int32_t *     ids,
                                           int                 n) {
-    auto rows = dit_encode_text_once(m, t, table, ids, n, false);
-    if (&t != &m->lyric || t.layers.empty() || t.layers.back().down->type != GGML_TYPE_F16) {
-        return rows;
-    }
-
-    // Check once at the text-cache boundary. A long lyric can overflow on some
-    // FP16 kernels even when the same device encoded a short warmup correctly.
-    const auto finite = [](float value) {
-        return std::isfinite(value);
-    };
-    if (std::all_of(rows.begin(), rows.end(), finite)) {
-        return rows;
-    }
-    fprintf(stderr, "[DiT] Non-finite lyric encoding; retrying the final FP16 projection with scaling\n");
-    rows = dit_encode_text_once(m, t, table, ids, n, true);
-    if (!std::all_of(rows.begin(), rows.end(), finite)) {
-        fprintf(stderr, "[DiT] FATAL: non-finite lyric encoding after the FP16 retry (%d tokens)\n", n);
-        exit(1);
+    const bool scale_final = (&t == &m->lyric && !t.layers.empty() && t.layers.back().down->type == GGML_TYPE_F16);
+    auto rows = dit_encode_text_once(m, t, table, ids, n, scale_final);
+    if (scale_final) {
+        const auto finite = [](float value) {
+            return std::isfinite(value);
+        };
+        if (!std::all_of(rows.begin(), rows.end(), finite)) {
+            fprintf(stderr, "[DiT] FATAL: non-finite lyric encoding with FP16 scaling (%d tokens)\n", n);
+            exit(1);
+        }
     }
     return rows;
 }
@@ -581,6 +579,74 @@ struct DitCondition {
     int                  frames;
 };
 
+// Upload all backbone graph inputs asynchronously from the host staging buffers.
+static void dit_set_inputs_async(Dit * m, const DitCondition & c, const float * value, float time) {
+    const int prompt = (int) (c.prompt.size() / m->prompt.hidden), lyric = (int) (c.lyric.size() / m->lyric.hidden);
+    // The sinusoid of dit_model.TimestepEmbedding: cosines, then sines, of time * frequency.
+    const int half = (int) m->in_time->ne[0] / 2;
+    m->in_wave.resize(2 * half);
+    for (int i = 0; i < half; i++) {
+        const float frequency = expf(-logf(10000.0f) * (float) i / (float) half);
+        m->in_wave[i]         = cosf(time * frequency);
+        m->in_wave[half + i]  = sinf(time * frequency);
+    }
+    const int total = prompt + lyric + 2 + c.frames;
+    if ((int) m->in_positions_buf.size() != total) {
+        m->in_positions_buf.resize(total);
+        m->in_reverse_buf.resize(total);
+        for (int i = 0; i < total; i++) {
+            m->in_positions_buf[i] = i;
+            m->in_reverse_buf[i]   = total - 1 - i;
+        }
+    }
+    // Preserve exact inputs from the last step so --profile can replay them safely.
+    m->last_value.assign(value, value + (size_t) c.frames * 128);
+    m->last_source = c.source;
+    m->last_mask   = c.mask;
+    m->last_marks  = c.marks;
+    m->last_codes  = c.codes;
+    m->last_prompt = c.prompt;
+    m->last_lyric  = c.lyric;
+
+    // The allocator may reuse an input's memory after its last reader, so all are set again.
+    auto set = [&](struct ggml_tensor * tensor, const void * data) {
+        ggml_backend_t b = ggml_backend_sched_get_tensor_backend(m->sched, tensor);
+        ggml_backend_tensor_set_async(b ? b : m->backends.backend, tensor, data, 0, ggml_nbytes(tensor));
+    };
+    set(m->in_value, m->last_value.data());
+    set(m->in_source, m->last_source.data());
+    set(m->in_mask, m->last_mask.data());
+    set(m->in_marks, m->last_marks.data());
+    set(m->in_codes, m->last_codes.data());
+    set(m->in_prompt, m->last_prompt.data());
+    set(m->in_lyric, m->last_lyric.data());
+    set(m->in_time, m->in_wave.data());
+    set(m->in_positions, m->in_positions_buf.data());
+    set(m->in_reverse, m->in_reverse_buf.data());
+}
+
+// Re-upload the last step's exact inputs and synchronize (e.g. before profile_graph).
+static void dit_set_inputs(Dit * m) {
+    if (!m->graph || m->last_value.empty()) {
+        return;
+    }
+    auto set = [&](struct ggml_tensor * tensor, const void * data) {
+        ggml_backend_t b = ggml_backend_sched_get_tensor_backend(m->sched, tensor);
+        ggml_backend_tensor_set_async(b ? b : m->backends.backend, tensor, data, 0, ggml_nbytes(tensor));
+    };
+    set(m->in_value, m->last_value.data());
+    set(m->in_source, m->last_source.data());
+    set(m->in_mask, m->last_mask.data());
+    set(m->in_marks, m->last_marks.data());
+    set(m->in_codes, m->last_codes.data());
+    set(m->in_prompt, m->last_prompt.data());
+    set(m->in_lyric, m->last_lyric.data());
+    set(m->in_time, m->in_wave.data());
+    set(m->in_positions, m->in_positions_buf.data());
+    set(m->in_reverse, m->in_reverse_buf.data());
+    ggml_backend_synchronize(m->backends.backend);
+}
+
 // One backbone evaluation: `value` [frames, 128] at ODE time `time` -> velocity [frames, 128].
 static void dit_velocity(Dit * m, const DitCondition & c, const float * value, float time, float * velocity) {
     const int prompt = (int) (c.prompt.size() / m->prompt.hidden), lyric = (int) (c.lyric.size() / m->lyric.hidden);
@@ -589,36 +655,12 @@ static void dit_velocity(Dit * m, const DitCondition & c, const float * value, f
     }
     auto started = std::chrono::steady_clock::now();
 
-    // The sinusoid of dit_model.TimestepEmbedding: cosines, then sines, of time * frequency.
-    const int          half = (int) m->in_time->ne[0] / 2;
-    std::vector<float> wave(2 * half);
-    for (int i = 0; i < half; i++) {
-        const float frequency = expf(-logf(10000.0f) * (float) i / (float) half);
-        wave[i]               = cosf(time * frequency);
-        wave[half + i]        = sinf(time * frequency);
-    }
-    const int            total = prompt + lyric + 2 + c.frames;
-    std::vector<int32_t> positions(total), reverse(total);
-    for (int i = 0; i < total; i++) {
-        positions[i] = i;
-        reverse[i]   = total - 1 - i;
-    }
-    // The allocator may reuse an input's memory after its last reader, so all are set again.
-    auto set = [](struct ggml_tensor * tensor, const void * data) {
-        ggml_backend_tensor_set(tensor, data, 0, ggml_nbytes(tensor));
-    };
-    set(m->in_value, value);
-    set(m->in_source, c.source.data());
-    set(m->in_mask, c.mask.data());
-    set(m->in_marks, c.marks.data());
-    set(m->in_codes, c.codes.data());
-    set(m->in_prompt, c.prompt.data());
-    set(m->in_lyric, c.lyric.data());
-    set(m->in_time, wave.data());
-    set(m->in_positions, positions.data());
-    set(m->in_reverse, reverse.data());
-    ggml_backend_sched_graph_compute(m->sched, m->graph);
-    ggml_backend_tensor_get(m->velocity, velocity, 0, ggml_nbytes(m->velocity));
+    dit_set_inputs_async(m, c, value, time);
+    ggml_backend_sched_graph_compute_async(m->sched, m->graph);
+    ggml_backend_t out_b = ggml_backend_sched_get_tensor_backend(m->sched, m->velocity);
+    ggml_backend_tensor_get_async(out_b ? out_b : m->backends.backend,
+                                  m->velocity, velocity, 0, ggml_nbytes(m->velocity));
+    ggml_backend_synchronize(m->backends.backend);
     m->seconds_backbone += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     m->evaluations++;
 }

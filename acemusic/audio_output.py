@@ -1,5 +1,8 @@
 """48 kHz stereo listening output shared by the CLI and web player."""
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import wave
@@ -72,11 +75,54 @@ def soft_clip(audio):
     return resample_poly(up, 1, 4, axis=0, window=FIR).clip(-1, 1)
 
 
-def processed_range(audio, start, end, gain):
-    """Include both filter tails so separate output ranges share a continuous waveform."""
+WORKERS = max(1, min(os.cpu_count() or 1, 16))
+MIN_PARALLEL_SAMPLES = RATE
+
+
+def _processed_slice(audio, start, end, gain):
+    """Process one contiguous range with both filter tails."""
     left = max(0, start - CONTEXT)
     samples = audio[left : min(len(audio), end + CONTEXT)] * np.float32(gain)
     return soft_clip(samples)[start - left : end - left]
+
+
+def processed_range(audio, start, end, gain):
+    """Include both filter tails so separate output ranges share a continuous waveform."""
+    length = end - start
+    if length <= 0 or WORKERS <= 1 or length < MIN_PARALLEL_SAMPLES * 2:
+        return _processed_slice(audio, start, end, gain)
+    n_chunks = min(WORKERS, length // MIN_PARALLEL_SAMPLES)
+    chunk = (length + n_chunks - 1) // n_chunks
+    spans = [(s, min(s + chunk, end)) for s in range(start, end, chunk)]
+    with ThreadPoolExecutor(max_workers=len(spans)) as pool:
+        parts = list(pool.map(lambda span: _processed_slice(audio, span[0], span[1], gain), spans))
+    return np.concatenate(parts, axis=0)
+
+
+def _iter_processed_chunks(audio, gain):
+    """Yield processed chunks in order while computing ahead across CPU cores."""
+    total = len(audio)
+    if not total:
+        return
+    block = min(BLOCK, max(MIN_PARALLEL_SAMPLES, (total + WORKERS - 1) // WORKERS))
+    spans = [(start, min(start + block, total)) for start in range(0, total, block)]
+    if WORKERS <= 1 or len(spans) == 1:
+        for start, end in spans:
+            yield _processed_slice(audio, start, end, gain)
+        return
+    workers = min(WORKERS, len(spans))
+    max_in_flight = workers * 2
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque()
+        span_iter = iter(spans)
+        for _ in range(min(max_in_flight, len(spans))):
+            start, end = next(span_iter)
+            pending.append(pool.submit(_processed_slice, audio, start, end, gain))
+        while pending:
+            yield pending.popleft().result()
+            nxt = next(span_iter, None)
+            if nxt is not None:
+                pending.append(pool.submit(_processed_slice, audio, nxt[0], nxt[1], gain))
 
 
 def write_wav(audio, destination):
@@ -88,8 +134,7 @@ def write_wav(audio, destination):
     try:
         with wave.open(str(path), "wb") as output:
             output.setparams((2, 3, RATE, 0, "NONE", "not compressed"))
-            for start in range(0, len(audio), BLOCK):
-                chunk = processed_range(audio, start, min(start + BLOCK, len(audio)), gain)
+            for chunk in _iter_processed_chunks(audio, gain):
                 ints = np.rint(chunk * 8388608).clip(-8388608, 8388607).astype("<i4")
                 output.writeframesraw(ints.view(np.uint8).reshape(-1, 4)[:, :3].tobytes())
         path.replace(destination)
@@ -105,8 +150,8 @@ def write_audio(audio, destination, kind):
         return write_wav(audio, destination)
     gain = track_gain(audio)
     with soundfile.SoundFile(str(destination), "w", samplerate=RATE, channels=2, **settings) as output:
-        for start in range(0, len(audio), BLOCK):
-            output.write(processed_range(audio, start, min(start + BLOCK, len(audio)), gain))
+        for chunk in _iter_processed_chunks(audio, gain):
+            output.write(chunk)
     return gain
 
 

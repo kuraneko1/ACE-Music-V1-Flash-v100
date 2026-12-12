@@ -7,8 +7,8 @@
 
 namespace {
 
-constexpr int MARKOV_MAX_CAND = 1024;
-constexpr int MARKOV_HIST_BINS = 64;
+constexpr int MARKOV_MAX_CAND = 2048;
+constexpr int MARKOV_HIST_BINS = 256;
 
 struct MarkovCandHeader {
     int   count;
@@ -128,9 +128,15 @@ __global__ void markov_hist_kernel(
     const int stride = gridDim.x * blockDim.x;
     for (int i = idx0; i < count; i += stride) {
         const float diff = gmax - logits_out[i];
-        int bin = (int) (diff * 4.0f);
-        if (bin < 0) bin = 0;
-        if (bin >= MARKOV_HIST_BINS) bin = MARKOV_HIST_BINS - 1;
+        int bin;
+        if (diff < 16.0f) {
+            bin = (int) (diff * 10.0f);
+            if (bin < 0) bin = 0;
+            if (bin > 159) bin = 159;
+        } else {
+            bin = 160 + (int) ((diff - 16.0f) * 2.0f);
+            if (bin >= MARKOV_HIST_BINS) bin = MARKOV_HIST_BINS - 1;
+        }
         atomicAdd(&s_hist[bin], 1);
     }
     __syncthreads();
@@ -150,6 +156,7 @@ __global__ void markov_collect_kernel(
         const int count,
         const int k_fetch) {
     __shared__ float s_thresh;
+    __shared__ int   s_abort;
     if (threadIdx.x == 0) {
         const float gmax = ordered_int_to_float(*d_max_bits);
         int acc = 0;
@@ -161,9 +168,23 @@ __global__ void markov_collect_kernel(
                 break;
             }
         }
-        s_thresh = (b_star == MARKOV_HIST_BINS - 1) ? -FLT_MAX : (gmax - (float) (b_star + 1) * 0.25f - 1e-5f);
+        if (acc > MARKOV_MAX_CAND || b_star == MARKOV_HIST_BINS - 1) {
+            s_abort = 1;
+            if (blockIdx.x == 0) {
+                d_cand->count = (acc > MARKOV_MAX_CAND) ? acc : (MARKOV_MAX_CAND + 1);
+            }
+        } else {
+            s_abort = 0;
+            const float upper = (b_star < 160)
+                ? (float) (b_star + 1) * 0.1f
+                : 16.0f + (float) (b_star - 159) * 0.5f;
+            s_thresh = gmax - upper - 1e-5f;
+        }
     }
     __syncthreads();
+    if (s_abort) {
+        return;
+    }
 
     const float thresh = s_thresh;
     const int idx0 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -181,12 +202,11 @@ __global__ void markov_collect_kernel(
 }
 
 __global__ void markov_reset_ctrl_kernel(int * d_max_bits, int * d_hist, int * d_cand_count) {
-    const int i = threadIdx.x;
-    if (i == 0) {
+    if (threadIdx.x == 0) {
         *d_max_bits   = float_to_ordered_int(-FLT_MAX);
         *d_cand_count = 0;
     }
-    if (i < MARKOV_HIST_BINS) {
+    for (int i = threadIdx.x; i < MARKOV_HIST_BINS; i += blockDim.x) {
         d_hist[i] = 0;
     }
 }
@@ -351,7 +371,7 @@ extern "C" int markov_gpu_correct_topk_pos(
         markov_gpu_free();
         return -2;
     }
-    markov_reset_ctrl_kernel<<<1, 64, 0, g_mg.stream>>>(g_mg.d_max_bits, g_mg.d_hist, &g_mg.d_cand->count);
+    markov_reset_ctrl_kernel<<<1, MARKOV_HIST_BINS, 0, g_mg.stream>>>(g_mg.d_max_bits, g_mg.d_hist, &g_mg.d_cand->count);
     if (!check_cuda(cudaGetLastError(), "correct_topk reset_ctrl launch")) {
         markov_gpu_free();
         return -2;

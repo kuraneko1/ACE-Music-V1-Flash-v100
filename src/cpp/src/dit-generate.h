@@ -180,7 +180,9 @@ static std::vector<float> dit_generate(Dit * m, const DitRequest & r) {
     const int frames = (int) r.music_tokens.size(), window = 768;
     // The full-song recipe repeats the final token and adds one silence row for odd lengths.
     const int padded    = frames + (r.full_context ? frames % 2 : 0);
-    const int reference = (int) (r.reference.size() / 128), locked = reference - r.redo;
+    const int reference = (int) (r.reference.size() / 128);
+    const int locked    = std::max(0, reference - r.redo);
+    const int redo      = std::min(r.redo, reference);
 
     DitCondition c;
     c.prompt = r.prompt;
@@ -224,8 +226,8 @@ static std::vector<float> dit_generate(Dit * m, const DitRequest & r) {
     result.resize((size_t) frames * 128);
     std::copy_n(r.reference.begin(), (size_t) locked * 128, result.begin());
     // The redone frames fade from the previous window's latents into the new ones.
-    for (int row = 0; row < r.redo; row++) {
-        const float blend = r.redo > 1 ? (float) row / (float) (r.redo - 1) : 0.0f;
+    for (int row = 0; row < redo; row++) {
+        const float blend = redo > 1 ? (float) row / (float) (redo - 1) : 0.0f;
         for (int i = 0; i < 128; i++) {
             const size_t at = (size_t) (locked + row) * 128 + i;
             result[at]      = r.reference[at] + blend * (result[at] - r.reference[at]);
