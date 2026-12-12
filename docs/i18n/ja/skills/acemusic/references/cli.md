@@ -115,7 +115,7 @@ Options:
       --lm-backend <lm-backend>
           Language model runtime; vLLM where installed, else the captured-graph runtime on an AMD GPU [possible values: mlx, vllm, transformers, cpp, nanovllm]
       --loop-depth <loop-depth>
-          Core passes per token: 1, 2 (default), or 3
+          Recurrent-block passes per token: 1, 2 (default), or 3
       --bits <bits>
           LM precision: MLX, C++ and the captured-graph runtime default to 4; the captured-graph runtime follows a compressed-tensors checkpoint instead, when the model directory holds one; vLLM loads the compressed-tensors checkpoint of that width (--target, or MODELS/lm-int4 / lm-int8) [possible values: 4, 8, 16]
       --draft-text <draft-text>
@@ -143,7 +143,7 @@ Options:
       --audio-device <audio-device>
           PyTorch device, e.g. cuda, mps or cpu
       --lm-device <lm-device>
-          Transformers baseline device; defaults to cuda, mps, then cpu
+          LM worker device (cpp, nanovllm, transformers), e.g. cuda, CUDA0, mps or cpu
       --ar-python <ar-python>
           Python interpreter for the LM worker
       --audio-python <audio-python>
@@ -200,7 +200,7 @@ Options:
       --lm-backend <lm-backend>
           Language model runtime; vLLM where installed, else the captured-graph runtime on an AMD GPU [possible values: mlx, vllm, transformers, cpp, nanovllm]
       --loop-depth <loop-depth>
-          Core passes per token: 1, 2 (default), or 3
+          Recurrent-block passes per token: 1, 2 (default), or 3
       --bits <bits>
           LM precision: MLX, C++ and the captured-graph runtime default to 4; the captured-graph runtime follows a compressed-tensors checkpoint instead, when the model directory holds one; vLLM loads the compressed-tensors checkpoint of that width (--target, or MODELS/lm-int4 / lm-int8) [possible values: 4, 8, 16]
       --draft-text <draft-text>
@@ -228,7 +228,7 @@ Options:
       --audio-device <audio-device>
           PyTorch device, e.g. cuda, mps or cpu
       --lm-device <lm-device>
-          Transformers baseline device; defaults to cuda, mps, then cpu
+          LM worker device (cpp, nanovllm, transformers), e.g. cuda, CUDA0, mps or cpu
       --ar-python <ar-python>
           Python interpreter for the LM worker
       --audio-python <audio-python>
