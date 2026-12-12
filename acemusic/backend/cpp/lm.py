@@ -152,7 +152,11 @@ def main():
         default=DRAFT_MUSIC,
         help=f"proposals per round for music tokens, 0 to {DRAFT_MAX}; 0 disables drafting (default: {DRAFT_MUSIC})",
     )
+    parser.add_argument("--device", default=None, help="ggml device, for example CUDA0 or CUDA1")
     args = parser.parse_args()
+    if args.device and args.device.upper().startswith("CUDA") and args.device[4:].isdigit():
+        import os
+        os.environ["CUDA_VISIBLE_DEVICES"] = args.device[4:]
     serve(
         lambda: AceMusicFlashLoopLM(args.model, args.drafter, args.draft_text, args.draft_music, checkpoint=args.checkpoint),
         args.checkpoint,

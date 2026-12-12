@@ -68,6 +68,9 @@
 #    include <unistd.h>
 #endif
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 // The protocol stream. Standard output itself is pointed at standard error in main, so that
 // nothing llama.cpp prints can end up between the protocol's lines.
@@ -182,13 +185,20 @@ static void distribution(const Engine &                   e,
                          const std::vector<llama_token> & stage,
                          Distribution &                   out) {
     // tokens of the window with their adjusted logits
-    std::vector<std::pair<llama_token, float>> penalized;
+    static thread_local std::vector<std::pair<llama_token, float>> penalized;
+    penalized.clear();
     if (r.window > 0 && r.penalty != 1.0) {
         const size_t from = stage.size() > (size_t) r.window ? stage.size() - r.window : 0;
         for (size_t i = from; i < stage.size(); i++) {
             const llama_token id = stage[i];
-            if (std::find_if(penalized.begin(), penalized.end(), [&](auto & entry) { return entry.first == id; }) ==
-                penalized.end()) {
+            bool found = false;
+            for (const auto & entry : penalized) {
+                if (entry.first == id) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
                 const double factor = std::pow(r.penalty, (double) std::count(stage.begin() + from, stage.end(), id));
                 penalized.emplace_back(id, (float) (logits[id] < 0 ? logits[id] * factor : logits[id] / factor));
             }
@@ -197,42 +207,77 @@ static void distribution(const Engine &                   e,
     // The top_k largest logits of the stage's vocabulary, kept in a min-heap. A penalty only
     // lowers a logit, so it is looked up for the few tokens that would enter the heap.
     // A count of 0 (or less) keeps the whole vocabulary.
-    const int                                  top_k = r.top_k > 0 ? r.top_k : e.n_vocab;
-    std::vector<std::pair<float, llama_token>> heap;
-    heap.reserve((size_t) top_k + 1);
+    const int top_k = r.top_k > 0 ? r.top_k : e.n_vocab;
+    static thread_local std::vector<std::pair<float, llama_token>> heap;
+    heap.clear();
+    if ((int) heap.capacity() < top_k + 1) {
+        heap.reserve((size_t) top_k + 1);
+    }
+    float heap_min = -INFINITY;
     auto offer = [&](llama_token id) {
         float value = logits[id];
-        if ((int) heap.size() == top_k && value <= heap.front().first) {
+        if ((int) heap.size() == top_k && value <= heap_min) {
             return;
         }
-        for (auto & entry : penalized) {
+        for (const auto & entry : penalized) {
             if (entry.first == id) {
                 value = entry.second;
+                break;
             }
         }
         if ((int) heap.size() < top_k) {
             heap.emplace_back(value, id);
             std::push_heap(heap.begin(), heap.end(), std::greater<>());
-        } else if (value > heap.front().first) {
+            if ((int) heap.size() == top_k) {
+                heap_min = heap.front().first;
+            }
+        } else if (value > heap_min) {
             std::pop_heap(heap.begin(), heap.end(), std::greater<>());
             heap.back() = { value, id };
             std::push_heap(heap.begin(), heap.end(), std::greater<>());
+            heap_min = heap.front().first;
+        }
+    };
+    auto scan_range = [&](llama_token beg, llama_token end_inc) {
+        llama_token id = beg;
+#if defined(__AVX2__)
+        // Fill heap first until full
+        while (id <= end_inc && (int) heap.size() < top_k) {
+            offer(id++);
+        }
+        if (id <= end_inc) {
+            __m256 vmin = _mm256_set1_ps(heap_min);
+            for (; id + 7 <= end_inc; id += 8) {
+                __m256 v = _mm256_loadu_ps(logits + id);
+                int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, vmin, _CMP_GT_OQ));
+                if (mask) {
+                    while (mask) {
+                        const int bit = __builtin_ctz(mask);
+                        offer(id + bit);
+                        mask &= mask - 1;
+                    }
+                    vmin = _mm256_set1_ps(heap_min);
+                }
+            }
+        }
+#endif
+        for (; id <= end_inc; id++) {
+            offer(id);
         }
     };
     if (r.allow_first >= 0) {
-        for (llama_token id = r.allow_first; id <= r.allow_last; id++) {
-            offer(id);
-        }
+        scan_range(r.allow_first, r.allow_last);
         for (llama_token id : r.stops) {
             offer(id);
         }
     } else {
         const llama_token blocked = r.block_first >= 0 ? r.block_first : e.n_vocab;
-        for (llama_token id = 0; id < blocked; id++) {
-            offer(id);
+        if (blocked > 0) {
+            scan_range(0, blocked - 1);
         }
-        for (llama_token id = r.block_first >= 0 ? r.block_last + 1 : e.n_vocab; id < e.n_vocab; id++) {
-            offer(id);
+        const llama_token after = r.block_first >= 0 ? r.block_last + 1 : e.n_vocab;
+        if (after < e.n_vocab) {
+            scan_range(after, e.n_vocab - 1);
         }
     }
     std::sort(heap.begin(), heap.end(), std::greater<>());
@@ -290,6 +335,19 @@ static void set_output_range(Engine & e, const Recipe & r) {
         count = high - low + 1;
     } else if (r.block_first >= 0 && r.block_last == e.n_vocab - 1) {
         count = r.block_first;
+    }
+    // Pad count up to a multiple of 32 so mmf (Volta Tensor Core GEMM) activates for output head
+    if (count > 0 && count < e.n_vocab) {
+        const int32_t rem = count % 32;
+        if (rem != 0) {
+            const int32_t pad = 32 - rem;
+            if (first + count + pad <= e.n_vocab) {
+                count += pad;
+            } else if (first >= pad) {
+                first -= pad;
+                count += pad;
+            }
+        }
     }
     llama_set_output_range(e.context, first, count);
     if (e.draft_context) {
@@ -385,12 +443,26 @@ static void prepare_speculative(Engine & e, const std::vector<llama_token> & ids
 // to the logit of every token, and llama.cpp's graph chains it on the most likely previous
 // token. When a proposal was sampled instead, the logits of the next position are corrected
 // here for the token actually proposed; only the rows of the stage's token range are needed.
+#if defined(__AVX2__) && defined(__F16C__)
+#include <immintrin.h>
+#endif
+
+#if defined(ACEMUSIC_MARKOV_GPU)
+extern "C" int           markov_gpu_init(int device_id, const uint16_t * h_w2_fp16, int count, int rank, int max_pos);
+extern "C" void          markov_gpu_upload_round(const float * const * logits_slices, int n_pos);
+extern "C" const float * markov_gpu_correct_pos(int pos, const float * change);
+#endif
+
 struct MarkovHead {
-    FILE *             file      = nullptr;
-    size_t             w1_offset = 0, w2_offset = 0;
-    int                rank  = 0;
-    llama_token        first = -1, last = -1;  // the range `rows` holds
-    std::vector<float> rows;                   // w2 of that range, [tokens, rank]
+    FILE *                   file      = nullptr;
+    size_t                   w1_offset = 0, w2_offset = 0;
+    int                      rank  = 0;
+    int                      n_vocab = 0;
+    int                      gpu_device = -1;
+    bool                     gpu_ready  = false;
+    llama_token              first = -1, last = -1;  // the range `rows_fp16` holds
+    std::vector<ggml_fp16_t> w1_fp16;                // full w1 cached in RAM [n_vocab, rank]
+    std::vector<ggml_fp16_t> rows_fp16;              // w2 of [first..last], [tokens, rank]
 };
 
 static void markov_open(MarkovHead & m, const std::string & path, int n_vocab) {
@@ -405,49 +477,113 @@ static void markov_open(MarkovHead & m, const std::string & path, int n_vocab) {
     const size_t w2_size           = gguf_get_tensor_size(gguf, w2);
     // w1 holds one column of `rank` float16 values per token
     m.rank                         = (int) (w1_size / sizeof(ggml_fp16_t) / n_vocab);
+    m.n_vocab                      = n_vocab;
     fprintf(stderr, "[LM] draft markov head: rank=%d w1=%.1f MiB w2=%.1f MiB\n", m.rank,
             (double) w1_size / (1024.0 * 1024.0), (double) w2_size / (1024.0 * 1024.0));
     gguf_free(gguf);
     m.file = fopen(path.c_str(), "rb");
-}
-
-// Rows [first, first + count) of one of the two matrices, float16 on disk, as float.
-static void markov_read(MarkovHead & m, size_t offset, llama_token first, size_t count, float * out) {
-    std::vector<ggml_fp16_t> half(count * m.rank);
-    seek_file(m.file, offset + (size_t) first * m.rank * sizeof(ggml_fp16_t));
-    const size_t got = fread(half.data(), sizeof(ggml_fp16_t), half.size(), m.file);
+    m.w1_fp16.resize((size_t) n_vocab * m.rank);
+    seek_file(m.file, m.w1_offset);
+    const size_t got = fread(m.w1_fp16.data(), sizeof(ggml_fp16_t), m.w1_fp16.size(), m.file);
     (void) got;
-    ggml_fp16_to_fp32_row(half.data(), out, (int64_t) half.size());
 }
 
-// logits[first..last] += w2[token] . (w1[proposed] - w1[assumed])
-static void markov_correct(MarkovHead & m,
-                           float *      logits,
-                           llama_token  first,
-                           llama_token  last,
-                           llama_token  proposed,
-                           llama_token  assumed) {
+// Rows [first, first + count) of one of the two matrices, float16 on disk.
+static void markov_read_fp16(MarkovHead & m, size_t offset, llama_token first, size_t count, ggml_fp16_t * out) {
+    seek_file(m.file, offset + (size_t) first * m.rank * sizeof(ggml_fp16_t));
+    const size_t got = fread(out, sizeof(ggml_fp16_t), count * m.rank, m.file);
+    (void) got;
+}
+
+// Ensure w2[first..last] is loaded (and uploaded to GPU if available).
+static void markov_ensure_range(MarkovHead & m, llama_token first, llama_token last) {
     if (m.first != first || m.last != last) {
-        m.rows.resize((size_t) (last - first + 1) * m.rank);
-        markov_read(m, m.w2_offset, first, (size_t) (last - first + 1), m.rows.data());
+        const size_t count = (size_t) (last - first + 1);
+        m.rows_fp16.resize(count * m.rank);
+        markov_read_fp16(m, m.w2_offset, first, count, m.rows_fp16.data());
         m.first = first;
         m.last  = last;
+#if defined(ACEMUSIC_MARKOV_GPU)
+        m.gpu_ready = markov_gpu_init(m.gpu_device, (const uint16_t *) m.rows_fp16.data(),
+                                      (int) count, m.rank, 16) != 0;
+        if (m.gpu_ready) {
+            fprintf(stderr, "[LM] markov_correct GPU ready: dev=%d rows=%zu rank=%d\n",
+                    m.gpu_device, count, m.rank);
+        }
+#endif
     }
-    std::vector<float> change(m.rank), other(m.rank);
-    markov_read(m, m.w1_offset, proposed, 1, change.data());
-    markov_read(m, m.w1_offset, assumed, 1, other.data());
-    for (int i = 0; i < m.rank; i++) {
+}
+
+// out[first..last] = in[first..last] + w2[token] . (w1[proposed] - w1[assumed])
+static void markov_correct(MarkovHead &  m,
+                           const float * in_logits,
+                           float *       out_logits,
+                           llama_token   first,
+                           llama_token   last,
+                           llama_token   proposed,
+                           llama_token   assumed,
+                           int           gpu_pos = -1) {
+    markov_ensure_range(m, first, last);
+    const int rank = m.rank;
+    alignas(32) float change[1024];
+    alignas(32) float other[1024];
+    ggml_fp16_to_fp32_row(m.w1_fp16.data() + (size_t) proposed * rank, change, rank);
+    ggml_fp16_to_fp32_row(m.w1_fp16.data() + (size_t) assumed  * rank, other,  rank);
+    for (int i = 0; i < rank; i++) {
         change[i] -= other[i];
     }
-    for (llama_token id = first; id <= last; id++) {
-        const float * row    = m.rows.data() + (size_t) (id - first) * m.rank;
-        float         sum[8] = { 0 };
-        for (int i = 0; i < m.rank; i += 8) {
-            for (int k = 0; k < 8; k++) {
-                sum[k] += row[i + k] * change[i + k];
-            }
+#if defined(ACEMUSIC_MARKOV_GPU)
+    if (m.gpu_ready && gpu_pos >= 0) {
+        const float * gpu_out = markov_gpu_correct_pos(gpu_pos, change);
+        if (gpu_out) {
+            std::memcpy(out_logits + first, gpu_out, (size_t) (last - first + 1) * sizeof(float));
+            return;
         }
-        logits[id] += ((sum[0] + sum[1]) + (sum[2] + sum[3])) + ((sum[4] + sum[5]) + (sum[6] + sum[7]));
+    }
+#endif
+    const ggml_fp16_t * __restrict__ rows_ptr = m.rows_fp16.data();
+    const float * __restrict__ src = in_logits + first;
+    float * __restrict__ dst       = out_logits + first;
+    const int64_t count = (int64_t) (last - first + 1);
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) num_threads(8)
+#endif
+    for (int64_t idx = 0; idx < count; idx++) {
+        const ggml_fp16_t * __restrict__ row = rows_ptr + (size_t) idx * rank;
+#if defined(__AVX2__) && defined(__F16C__)
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps();
+        __m256 acc3 = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 32 <= rank; i += 32) {
+            __m256 r0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (row + i)));
+            __m256 r1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (row + i + 8)));
+            __m256 r2 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (row + i + 16)));
+            __m256 r3 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (row + i + 24)));
+            acc0 = _mm256_fmadd_ps(r0, _mm256_load_ps(change + i),      acc0);
+            acc1 = _mm256_fmadd_ps(r1, _mm256_load_ps(change + i + 8),  acc1);
+            acc2 = _mm256_fmadd_ps(r2, _mm256_load_ps(change + i + 16), acc2);
+            acc3 = _mm256_fmadd_ps(r3, _mm256_load_ps(change + i + 24), acc3);
+        }
+        acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        for (; i + 8 <= rank; i += 8) {
+            __m256 r0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (row + i)));
+            acc0 = _mm256_fmadd_ps(r0, _mm256_load_ps(change + i), acc0);
+        }
+        __m128 lo = _mm256_castps256_ps128(acc0);
+        __m128 hi = _mm256_extractf128_ps(acc0, 1);
+        __m128 s  = _mm_add_ps(lo, hi);
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        dst[idx] = src[idx] + _mm_cvtss_f32(s);
+#else
+        float sum = 0.0f;
+        for (int i = 0; i < rank; i++) {
+            sum += ggml_fp16_to_fp32(row[i]) * change[i];
+        }
+        dst[idx] = src[idx] + sum;
+#endif
     }
 }
 
@@ -523,11 +659,27 @@ static void sample_speculative(Engine & e, const Recipe & r, const std::vector<l
         std::vector<llama_token> proposed, seen = stage;
         q.resize(greedy.size());
         const auto sampling_started = std::chrono::steady_clock::now();
+#if defined(ACEMUSIC_MARKOV_GPU)
+        if (r.allow_first >= 0 && greedy.size() > 1) {
+            markov_ensure_range(g_markov, r.allow_first, r.allow_last);
+            if (g_markov.gpu_ready) {
+                const float * slices[16];
+                const int n_up = std::min<int>((int) greedy.size() - 1, 16);
+                for (int k = 0; k < n_up; ++k) {
+                    slices[k] = llama_get_logits_ith(e.draft_context, k + 1) + r.allow_first;
+                }
+                markov_gpu_upload_round(slices, n_up);
+            }
+        }
+#endif
         for (size_t j = 0; j < greedy.size(); j++) {
             const float * logits = llama_get_logits_ith(e.draft_context, (int32_t) j);
             if (j > 0 && proposed[j - 1] != greedy[j - 1] && r.allow_first >= 0) {
-                std::copy(logits, logits + e.n_vocab, corrected.begin());
-                markov_correct(g_markov, corrected.data(), r.allow_first, r.allow_last, proposed[j - 1], greedy[j - 1]);
+                for (llama_token id : r.stops) {
+                    corrected[id] = logits[id];
+                }
+                markov_correct(g_markov, logits, corrected.data(), r.allow_first, r.allow_last,
+                               proposed[j - 1], greedy[j - 1], (int) j - 1);
                 logits = corrected.data();
             }
             distribution(e, r, logits, seen, q[j]);

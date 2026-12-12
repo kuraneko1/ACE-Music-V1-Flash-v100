@@ -1,23 +1,1438 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1596,6 +1596,11 @@
+ 
+             // DSpark: read from the first draft slot, truncate below the confidence threshold
+             const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
++            int32_t out_first = 0, out_count = 0;
++            llama_get_output_range(ctx_dft, &out_first, &out_count);
++            const int32_t n_vocab_dft = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
++            const int32_t scan_beg = (out_count > 0 && out_count < n_vocab_dft) ? out_first : 0;
++            const int32_t scan_end = (out_count > 0 && out_count < n_vocab_dft) ? (out_first + out_count) : n_vocab_dft;
+             for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                 const int32_t idx = beg + i;
+ 
+@@ -1603,21 +1608,16 @@
+                     break;
+                 }
+ 
+-                common_sampler_sample(smpl, ctx_dft, idx, true);
+-
+-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
+-
+-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+-                    LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
++                const float * logits = llama_get_logits_ith(ctx_dft, idx);
++                llama_token best_id = scan_beg;
++                float best_val = logits[scan_beg];
++                for (int32_t t = scan_beg + 1; t < scan_end; ++t) {
++                    if (logits[t] > best_val) {
++                        best_val = logits[t];
++                        best_id  = t;
++                    }
+                 }
+-
+-                const llama_token id = cur_p->data[0].id;
+-
+-                common_sampler_accept(smpl, id, true);
+-
+-                result.push_back(id);
++                result.push_back(best_id);
+             }
+ 
+             if (result.size() < (size_t) params.n_min) {
+diff --git a/conversion/qwen.py b/conversion/qwen.py
+--- a/conversion/qwen.py
++++ b/conversion/qwen.py
+@@ -1145,6 +1145,13 @@
+     def set_gguf_parameters(self):
+         super().set_gguf_parameters()
+         self.gguf_writer.add_sample_from_anchor(self._sample_from_anchor)
++        # HF taps name layer outputs; llama.cpp captures the following input.
++        for depth, taps in self.hparams.get("target_layer_ids_by_depth", {}).items():
++            expected = self.hparams.get("target_layer_ids", [])
++            if (depth not in ("1", "2", "3") or len(taps) != len(expected) or not taps
++                    or any(type(i) is not int or not 0 <= i < 16 + 8 * int(depth) for i in taps)):
++                raise ValueError(f"Invalid Flash draft taps for depth {depth}")
++            self.gguf_writer.add_array(f"ace.flash.draft_taps.{depth}", [i + 1 for i in taps])
+ 
+         # confidence head is optional: vanilla-markov exports ship without it
+         has_conf = any("confidence_head.proj" in name for name in self.model_tensors)
+diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
+--- a/ggml/cmake/common.cmake
++++ b/ggml/cmake/common.cmake
+@@ -100,7 +100,12 @@
+     list(REMOVE_DUPLICATES FA_COMBINATIONS)
+ 
+     string(REPLACE ";" "," FA_QUANTS_DEFINE "${FA_QUANTS}")
+-    add_compile_definitions(GGML_CUDA_FA_QUANTS="${FA_QUANTS_DEFINE}")
++    # A HIP build on Windows runs hipcc without a shell, so the quotes CMake adds around a
++    # string definition are consumed before the compiler sees them and the value arrives as
++    # bare identifiers. The list only feeds a feature string, so it is left out there.
++    if (NOT (WIN32 AND GGML_HIP))
++        add_compile_definitions(GGML_CUDA_FA_QUANTS="${FA_QUANTS_DEFINE}")
++    endif()
+     foreach (TYPE_V IN LISTS FA_TYPES)
+         foreach (TYPE_K IN LISTS FA_TYPES)
+             if ("${TYPE_K}-${TYPE_V}" IN_LIST FA_COMBINATIONS)
+diff --git a/ggml/src/ggml-cuda/binbcast.cu b/ggml/src/ggml-cuda/binbcast.cu
+--- a/ggml/src/ggml-cuda/binbcast.cu
++++ b/ggml/src/ggml-cuda/binbcast.cu
+@@ -165,6 +165,53 @@
+     dst_row[i0] = ggml_cuda_cast<dst_t>(result);
+ }
+ 
++template <float (*bin_op)(const float, const float), bool bcast_x>
++static __global__ void k_bin_bcast_f32_vec4(
++        const float4 * __restrict__ src0,
++        const float *  __restrict__ src1,
++        float4 *       __restrict__ dst,
++        const uint32_t ne0_4,
++        const uint32_t ne1,
++        const uint32_t ne2,
++        const uint3    ne3,
++        const uint3    ne11,
++        const uint3    ne12,
++        const uint3    ne13,
++        const uint32_t s1_4, const uint32_t s2_4, const uint32_t s3_4,
++        const uint32_t s01_4, const uint32_t s02_4, const uint32_t s03_4,
++        const uint32_t s11, const uint32_t s12, const uint32_t s13) {
++    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
++    const uint32_t i1  = blockIdx.y;
++    const uint32_t i23 = blockIdx.z;
++    const uint32_t i2  = fastdiv(i23, ne3);
++    const uint32_t i3  = i23 - i2 * ne3.z;
++    if (i1 >= ne1 || i2 >= ne2 || i3 >= ne3.z) return;
++
++    const uint32_t i11 = fastmodulo(i1, ne11);
++    const uint32_t i12 = fastmodulo(i2, ne12);
++    const uint32_t i13 = fastmodulo(i3, ne13);
++
++    const float4 * __restrict__ s0_row = src0 + size_t(i3)*s03_4 + size_t(i2)*s02_4 + size_t(i1)*s01_4;
++    float4 *       __restrict__ d_row  = dst  + size_t(i3)*s3_4  + size_t(i2)*s2_4  + size_t(i1)*s1_4;
++    const size_t i_src1 = size_t(i13)*s13 + size_t(i12)*s12 + size_t(i11)*s11;
++    const uint32_t stride = blockDim.x * gridDim.x;
++
++    if constexpr (bcast_x) {
++        const float b = src1[i_src1];
++        for (uint32_t i0 = idx; i0 < ne0_4; i0 += stride) {
++            const float4 a = s0_row[i0];
++            d_row[i0] = make_float4(bin_op(a.x, b), bin_op(a.y, b), bin_op(a.z, b), bin_op(a.w, b));
++        }
++    } else {
++        const float4 * __restrict__ s1_row = reinterpret_cast<const float4 *>(src1 + i_src1);
++        for (uint32_t i0 = idx; i0 < ne0_4; i0 += stride) {
++            const float4 a = s0_row[i0];
++            const float4 b = s1_row[i0];
++            d_row[i0] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
++        }
++    }
++}
++
+ template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
+ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                   const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
+@@ -310,6 +357,47 @@
+ 
+         GGML_ASSERT(ne2 * ne3 <= std::numeric_limits<unsigned int>::max());
+ 
++        if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> &&
++                      std::is_same_v<dst_t, float> && sizeof...(I) == 0) {
++            if (src0_dd != nullptr && s00 == 1 && (ne0 & 3) == 0 &&
++                (s1 & 3) == 0 && (s2 & 3) == 0 && (s3 & 3) == 0 &&
++                (s01 & 3) == 0 && (s02 & 3) == 0 && (s03 & 3) == 0 &&
++                ((uintptr_t) src0_dd & 15) == 0 && ((uintptr_t) dst_dd & 15) == 0 &&
++                ne1 <= 65535 && ne2 * ne3 <= 65535) {
++                const bool is_bcast_x = (cne1[0] == 1);
++                const bool is_elem_x  = (cne1[0] == ne0 && s10 == 1 &&
++                                         (s11 & 3) == 0 && (s12 & 3) == 0 && (s13 & 3) == 0 &&
++                                         ((uintptr_t) src1_dd & 15) == 0);
++                if (is_bcast_x || is_elem_x) {
++                    const uint32_t ne0_4 = (uint32_t) (ne0 >> 2);
++                    const uint32_t bs = 256;
++                    const uint32_t gx = std::min<uint32_t>((ne0_4 + bs - 1) / bs, 65535U);
++                    const dim3 grid(gx, (unsigned) ne1, (unsigned) (ne2 * ne3));
++                    const dim3 block(std::min<uint32_t>(ne0_4, bs), 1, 1);
++                    const uint3 ne3_fd  = init_fastdiv_values((uint32_t) ne3);
++                    const uint3 ne11_fd = init_fastdiv_values((uint32_t) cne1[1]);
++                    const uint3 ne12_fd = init_fastdiv_values((uint32_t) cne1[2]);
++                    const uint3 ne13_fd = init_fastdiv_values((uint32_t) cne1[3]);
++                    if (is_bcast_x) {
++                        k_bin_bcast_f32_vec4<bin_op, true><<<grid, block, 0, stream>>>(
++                            reinterpret_cast<const float4 *>(src0_dd), src1_dd, reinterpret_cast<float4 *>(dst_dd),
++                            ne0_4, (uint32_t) ne1, (uint32_t) ne2, ne3_fd, ne11_fd, ne12_fd, ne13_fd,
++                            (uint32_t) (s1 >> 2), (uint32_t) (s2 >> 2), (uint32_t) (s3 >> 2),
++                            (uint32_t) (s01 >> 2), (uint32_t) (s02 >> 2), (uint32_t) (s03 >> 2),
++                            (uint32_t) s11, (uint32_t) s12, (uint32_t) s13);
++                    } else {
++                        k_bin_bcast_f32_vec4<bin_op, false><<<grid, block, 0, stream>>>(
++                            reinterpret_cast<const float4 *>(src0_dd), src1_dd, reinterpret_cast<float4 *>(dst_dd),
++                            ne0_4, (uint32_t) ne1, (uint32_t) ne2, ne3_fd, ne11_fd, ne12_fd, ne13_fd,
++                            (uint32_t) (s1 >> 2), (uint32_t) (s2 >> 2), (uint32_t) (s3 >> 2),
++                            (uint32_t) (s01 >> 2), (uint32_t) (s02 >> 2), (uint32_t) (s03 >> 2),
++                            (uint32_t) s11, (uint32_t) s12, (uint32_t) s13);
++                    }
++                    return;
++                }
++            }
++        }
++
+         const int block_size = 128;
+ 
+         int64_t hne0 = std::max(ne0 / 2LL, 1LL);
+diff --git a/ggml/src/ggml-cuda/conv2d.cu b/ggml/src/ggml-cuda/conv2d.cu
+--- a/ggml/src/ggml-cuda/conv2d.cu
++++ b/ggml/src/ggml-cuda/conv2d.cu
+@@ -123,6 +123,312 @@
+         (unsigned) x < (unsigned) iw && (unsigned) y < (unsigned) ih ? input[(nc * ih + y) * iw + x] : 0.0f);
+ }
+ 
++template <typename T>
++static __global__ void conv2d_direct_oc2_k7_f32(const float * __restrict__ input,
++                                                const T * __restrict__ kernel,
++                                                float * __restrict__ output,
++                                                const int iw,
++                                                const int ih,
++                                                const int ow,
++                                                const int oh,
++                                                const int pd_x,
++                                                const int pd_y,
++                                                const int ic) {
++    constexpr int TW = 32;
++    constexpr int TH = 8;
++    constexpr int OH_BLK = TH * 2;  // 16 rows per block (2 rows per thread)
++    constexpr int SW = TW + 6;      // 38
++    constexpr int SH = OH_BLK + 6;  // 22
++
++    __shared__ float s_in[SH][SW];
++    __shared__ float s_w[2][49];
++
++    const int tx    = threadIdx.x;
++    const int ty    = threadIdx.y;
++    const int tid   = ty * TW + tx;
++    const int bx    = blockIdx.x * TW;
++    const int by    = blockIdx.y * OH_BLK;
++    const int n     = blockIdx.z;
++    const int out_x = bx + tx;
++    const int out_y0 = by + ty;
++    const int out_y1 = by + ty + TH;
++
++    const int in_x0 = bx - pd_x;
++    const int in_y0 = by - pd_y;
++    const int64_t in_plane  = int64_t(iw) * ih;
++    const int64_t out_plane = int64_t(ow) * oh;
++
++    float a0_0 = 0.0f, a0_1 = 0.0f;
++    float a1_0 = 0.0f, a1_1 = 0.0f;
++
++    constexpr int tile_elems = SW * SH;  // 836
++    const bool x_ok  = out_x < ow;
++    const bool y0_ok = out_y0 < oh;
++    const bool y1_ok = out_y1 < oh;
++
++    for (int ci = 0; ci < ic; ++ci) {
++        const float * in_ptr = input + (int64_t(n) * ic + ci) * in_plane;
++#pragma unroll
++        for (int idx = tid; idx < tile_elems; idx += TW * TH) {
++            const int sy = idx / SW;
++            const int sx = idx - sy * SW;
++            const int iy = in_y0 + sy;
++            const int ix = in_x0 + sx;
++            s_in[sy][sx] = ((unsigned) ix < (unsigned) iw && (unsigned) iy < (unsigned) ih)
++                               ? in_ptr[int64_t(iy) * iw + ix]
++                               : 0.0f;
++        }
++        if (tid < 98) {
++            const int co = tid >= 49 ? 1 : 0;
++            const int k  = tid - co * 49;
++            s_w[co][k]   = ggml_cuda_cast<float>(kernel[(int64_t(co) * ic + ci) * 49 + k]);
++        }
++        __syncthreads();
++
++        if (x_ok && y0_ok) {
++            for (int ky = 0; ky < 7; ++ky) {
++                const int sy0 = ty + ky;
++                const int sy1 = ty + TH + ky;
++                const int k0  = ky * 7;
++#pragma unroll
++                for (int kx = 0; kx < 7; ++kx) {
++                    const float w0 = s_w[0][k0 + kx];
++                    const float w1 = s_w[1][k0 + kx];
++                    const float v0 = s_in[sy0][tx + kx];
++                    a0_0 = fmaf(v0, w0, a0_0);
++                    a0_1 = fmaf(v0, w1, a0_1);
++                    if (y1_ok) {
++                        const float v1 = s_in[sy1][tx + kx];
++                        a1_0 = fmaf(v1, w0, a1_0);
++                        a1_1 = fmaf(v1, w1, a1_1);
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    if (x_ok && y0_ok) {
++        const int64_t off0 = int64_t(out_y0) * ow + out_x;
++        output[(int64_t(n) * 2 + 0) * out_plane + off0] = a0_0;
++        output[(int64_t(n) * 2 + 1) * out_plane + off0] = a0_1;
++        if (y1_ok) {
++            const int64_t off1 = int64_t(out_y1) * ow + out_x;
++            output[(int64_t(n) * 2 + 0) * out_plane + off1] = a1_0;
++            output[(int64_t(n) * 2 + 1) * out_plane + off1] = a1_1;
++        }
++    }
++}
++
++template <typename T>
++static __global__ void conv2d_direct_small_oc_f32(const float * __restrict__ input,
++                                                  const T * __restrict__ kernel,
++                                                  float * __restrict__ output,
++                                                  const int iw,
++                                                  const int ih,
++                                                  const int ow,
++                                                  const int oh,
++                                                  const int kw,
++                                                  const int kh,
++                                                  const int pd_x,
++                                                  const int pd_y,
++                                                  const int ic,
++                                                  const int oc) {
++    constexpr int TW     = 32;
++    constexpr int TH     = 8;
++    constexpr int MAX_K  = 9;
++    constexpr int MAX_OC = 8;
++    constexpr int SW_MAX = TW + MAX_K - 1;
++    constexpr int SH_MAX = TH + MAX_K - 1;
++
++    __shared__ float s_in[SH_MAX][SW_MAX];
++    __shared__ float s_w[MAX_OC][MAX_K * MAX_K];
++
++    const int tx    = threadIdx.x;
++    const int ty    = threadIdx.y;
++    const int tid   = ty * TW + tx;
++    const int bx    = blockIdx.x * TW;
++    const int by    = blockIdx.y * TH;
++    const int n     = blockIdx.z;
++    const int out_x = bx + tx;
++    const int out_y = by + ty;
++
++    const int sw   = TW + kw - 1;
++    const int sh   = TH + kh - 1;
++    const int kwkh = kw * kh;
++    const int in_x0 = bx - pd_x;
++    const int in_y0 = by - pd_y;
++    const int64_t in_plane  = int64_t(iw) * ih;
++    const int64_t out_plane = int64_t(ow) * oh;
++
++    float acc[MAX_OC];
++#pragma unroll
++    for (int co = 0; co < MAX_OC; ++co) {
++        acc[co] = 0.0f;
++    }
++
++    const int tile_elems = sw * sh;
++    const int w_elems    = oc * kwkh;
++
++    for (int ci = 0; ci < ic; ++ci) {
++        const float * in_ptr = input + (int64_t(n) * ic + ci) * in_plane;
++        for (int idx = tid; idx < tile_elems; idx += TW * TH) {
++            const int sy = idx / sw;
++            const int sx = idx - sy * sw;
++            const int iy = in_y0 + sy;
++            const int ix = in_x0 + sx;
++            float     v  = 0.0f;
++            if ((unsigned) ix < (unsigned) iw && (unsigned) iy < (unsigned) ih) {
++                v = in_ptr[int64_t(iy) * iw + ix];
++            }
++            s_in[sy][sx] = v;
++        }
++        for (int idx = tid; idx < w_elems; idx += TW * TH) {
++            const int co = idx / kwkh;
++            const int k  = idx - co * kwkh;
++            s_w[co][k]   = ggml_cuda_cast<float>(kernel[(int64_t(co) * ic + ci) * kwkh + k]);
++        }
++        __syncthreads();
++
++        if (out_x < ow && out_y < oh) {
++            for (int ky = 0; ky < kh; ++ky) {
++                const int sy = ty + ky;
++                const int ky_off = ky * kw;
++#pragma unroll
++                for (int kx = 0; kx < kw; ++kx) {
++                    const float v = s_in[sy][tx + kx];
++                    const int   k = ky_off + kx;
++                    for (int co = 0; co < oc; ++co) {
++                        acc[co] = fmaf(v, s_w[co][k], acc[co]);
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    if (out_x < ow && out_y < oh) {
++        const int64_t out_off = int64_t(out_y) * ow + out_x;
++        for (int co = 0; co < oc; ++co) {
++            output[(int64_t(n) * oc + co) * out_plane + out_off] = acc[co];
++        }
++    }
++}
++
++static __global__ void conv2d_im2col_tile_f16_vec8(const float * __restrict__ input,
++                                                   half * __restrict__ col,
++                                                   const int iw,
++                                                   const int ih,
++                                                   const int ow,
++                                                   const uint3 ow_fd,
++                                                   const int kw,
++                                                   const int kh,
++                                                   const int st_x,
++                                                   const int st_y,
++                                                   const int pd_x,
++                                                   const int pd_y,
++                                                   const int dl_x,
++                                                   const int dl_y,
++                                                   const int pos0,
++                                                   const int cur_pos,
++                                                   const int ld_col,
++                                                   const int ic) {
++    const int p8 = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
++    if (p8 >= ld_col) {
++        return;
++    }
++    const int kwkh = kw * kh;
++    const int pos  = pos0 + p8;
++    const int y0   = int(fastdiv(uint32_t(pos), ow_fd));
++    const int x0   = pos - y0 * ow;
++    const bool fast_row = (st_x == 1 && dl_x == 1 && p8 + 8 <= cur_pos && x0 + 8 <= ow && kw <= 9);
++
++    for (int ci = blockIdx.y; ci < ic; ci += gridDim.y) {
++        const float * in_c  = input + int64_t(ci) * ih * iw;
++        const int     kbase = ci * kwkh;
++        if (fast_row) {
++            const int in_x_start = x0 - pd_x;
++            for (int ky = 0; ky < kh; ++ky) {
++                const int in_y = y0 * st_y + ky * dl_y - pd_y;
++                if ((unsigned) in_y >= (unsigned) ih) {
++                    const uint4 zero4 = make_uint4(0, 0, 0, 0);
++                    for (int kx = 0; kx < kw; ++kx) {
++                        *reinterpret_cast<uint4 *>(col + int64_t(kbase + ky * kw + kx) * ld_col + p8) = zero4;
++                    }
++                    continue;
++                }
++                const float * row_ptr = in_c + int64_t(in_y) * iw;
++                half          strip[16];  // 8 + MAX_KW(9) - 1 = 16
++                const int     strip_len = 8 + kw - 1;
++                if (in_x_start >= 0 && in_x_start + strip_len <= iw) {
++#pragma unroll
++                    for (int s = 0; s < strip_len; ++s) {
++                        strip[s] = __float2half(row_ptr[in_x_start + s]);
++                    }
++                } else {
++                    for (int s = 0; s < strip_len; ++s) {
++                        const int ix = in_x_start + s;
++                        strip[s]     = ((unsigned) ix < (unsigned) iw) ? __float2half(row_ptr[ix]) : __float2half(0.0f);
++                    }
++                }
++                for (int kx = 0; kx < kw; ++kx) {
++                    half2 h0 = __halves2half2(strip[kx + 0], strip[kx + 1]);
++                    half2 h1 = __halves2half2(strip[kx + 2], strip[kx + 3]);
++                    half2 h2 = __halves2half2(strip[kx + 4], strip[kx + 5]);
++                    half2 h3 = __halves2half2(strip[kx + 6], strip[kx + 7]);
++                    uint4 v;
++                    v.x = *reinterpret_cast<const unsigned int *>(&h0);
++                    v.y = *reinterpret_cast<const unsigned int *>(&h1);
++                    v.z = *reinterpret_cast<const unsigned int *>(&h2);
++                    v.w = *reinterpret_cast<const unsigned int *>(&h3);
++                    *reinterpret_cast<uint4 *>(col + int64_t(kbase + ky * kw + kx) * ld_col + p8) = v;
++                }
++            }
++        } else {
++            int oys[8], oxs[8];
++#pragma unroll
++            for (int lane = 0; lane < 8; ++lane) {
++                const int p_i = p8 + lane;
++                if (p_i < cur_pos) {
++                    const int gp = pos0 + p_i;
++                    oys[lane]    = int(fastdiv(uint32_t(gp), ow_fd));
++                    oxs[lane]    = gp - oys[lane] * ow;
++                } else {
++                    oys[lane] = -1;
++                    oxs[lane] = -1;
++                }
++            }
++            for (int ky = 0; ky < kh; ++ky) {
++                for (int kx = 0; kx < kw; ++kx) {
++                    half h[8];
++#pragma unroll
++                    for (int lane = 0; lane < 8; ++lane) {
++                        float val = 0.0f;
++                        if (oys[lane] >= 0) {
++                            const int in_y = oys[lane] * st_y + ky * dl_y - pd_y;
++                            const int in_x = oxs[lane] * st_x + kx * dl_x - pd_x;
++                            if ((unsigned) in_x < (unsigned) iw && (unsigned) in_y < (unsigned) ih) {
++                                val = in_c[int64_t(in_y) * iw + in_x];
++                            }
++                        }
++                        h[lane] = __float2half(val);
++                    }
++                    half2 h0 = __halves2half2(h[0], h[1]);
++                    half2 h1 = __halves2half2(h[2], h[3]);
++                    half2 h2 = __halves2half2(h[4], h[5]);
++                    half2 h3 = __halves2half2(h[6], h[7]);
++                    uint4 v;
++                    v.x = *reinterpret_cast<const unsigned int *>(&h0);
++                    v.y = *reinterpret_cast<const unsigned int *>(&h1);
++                    v.z = *reinterpret_cast<const unsigned int *>(&h2);
++                    v.w = *reinterpret_cast<const unsigned int *>(&h3);
++                    *reinterpret_cast<uint4 *>(col + int64_t(kbase + ky * kw + kx) * ld_col + p8) = v;
++                }
++            }
++        }
++    }
++}
++
+ template <int KW, int KH, bool use_mma>
+ static __global__ void conv2d_implicit_gemm_f16(const half * __restrict__ input,
+                                                 const half * __restrict__ weight,
+@@ -387,8 +693,9 @@
+         turing_mma_available(device.cc) || amd_wmma_available(device.cc) || amd_mfma_available(device.cc);
+     // Devices without a native fragment implementation in mma.cuh can share the tiling.
+     const bool use_simt   = GGML_CUDA_CC_IS_MTHREADS(device.cc) || (GGML_CUDA_CC_IS_AMD(device.cc) && !use_mma && IC * KW * KH >= 64);
+-    const bool pointwise  = KW == 1 && KH == 1 && ST_X == 1 && ST_Y == 1 && PD_X == 0 && PD_Y == 0;
+-    const bool use_blas   = pointwise && fast_fp16_hardware_available(device.cc);
++    const bool pointwise      = KW == 1 && KH == 1 && ST_X == 1 && ST_Y == 1 && PD_X == 0 && PD_Y == 0;
++    const bool use_blas       = pointwise && fast_fp16_hardware_available(device.cc);
++    const bool use_tiled_blas = !use_mma && !use_blas && !use_simt && fp16_mma_hardware_available(device.cc);
+     // Short reductions on small maps do not amortize conversion and launch costs.
+     const bool small_conv = IC * KW * KH < 64 && OW * OH < 512;
+ 
+@@ -397,6 +704,95 @@
+     const bool    padded_fits = padded_w > 0 && padded_w <= limit && padded_h > 0 && padded_h <= limit &&
+                              padded_w * padded_h <= limit && IC * B <= limit / (padded_w * padded_h);
+     const bool kernel_ok = kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32;
++
++    if (kernel_ok && OC <= 8 && ST_X == 1 && ST_Y == 1 && DL_X == 1 && DL_Y == 1 &&
++        KW <= 9 && KH <= 9 && PD_X >= 0 && PD_Y >= 0 &&
++        OW * OH >= 256 && B <= 65535 &&
++        (OW + 31) / 32 <= 65535 && (OH + 7) / 8 <= 65535) {
++        if (OC == 2 && KW == 7 && KH == 7) {
++            const dim3 block(32, 8);
++            const dim3 grid(unsigned((OW + 31) / 32), unsigned((OH + 15) / 16), unsigned(B));
++            if (kernel->type == GGML_TYPE_F16) {
++                conv2d_direct_oc2_k7_f32<half><<<grid, block, 0, st>>>(
++                    X_D, (const half *) K_D, Y_D, int(IW), int(IH), int(OW), int(OH), PD_X, PD_Y, int(IC));
++            } else {
++                conv2d_direct_oc2_k7_f32<float><<<grid, block, 0, st>>>(
++                    X_D, K_D, Y_D, int(IW), int(IH), int(OW), int(OH), PD_X, PD_Y, int(IC));
++            }
++            return;
++        }
++        const dim3 block(32, 8);
++        const dim3 grid(unsigned((OW + 31) / 32), unsigned((OH + 7) / 8), unsigned(B));
++        if (kernel->type == GGML_TYPE_F16) {
++            conv2d_direct_small_oc_f32<half><<<grid, block, 0, st>>>(
++                X_D, (const half *) K_D, Y_D, int(IW), int(IH), int(OW), int(OH),
++                int(KW), int(KH), PD_X, PD_Y, int(IC), int(OC));
++        } else {
++            conv2d_direct_small_oc_f32<float><<<grid, block, 0, st>>>(
++                X_D, K_D, Y_D, int(IW), int(IH), int(OW), int(OH),
++                int(KW), int(KH), PD_X, PD_Y, int(IC), int(OC));
++        }
++        return;
++    }
++
++    if (kernel_ok && use_tiled_blas && !small_conv &&
++        ggml_nelements(input) <= limit && ggml_nelements(kernel) <= limit && total <= limit &&
++        IC * KW * KH <= limit && OW * OH <= limit &&
++        PD_X >= 0 && PD_Y >= 0 && ST_X > 0 && ST_Y > 0 && DL_X > 0 && DL_Y > 0) {
++        ggml_cuda_pool_alloc<half> k_half(ctx.pool());
++        const half *               K_H = (const half *) K_D;
++        if (kernel->type == GGML_TYPE_F32) {
++            K_H = k_half.alloc(ggml_nelements(kernel));
++            ggml_get_to_fp16_cuda(GGML_TYPE_F32)(K_D, k_half.get(), ggml_nelements(kernel), st);
++        }
++        const int                  k_total       = int(IC * KW * KH);
++        const int                  positions     = int(OW * OH);
++        const int64_t              max_col_elems = 64LL * 1024 * 1024;  // 128 MiB FP16 scratch
++        const int64_t              max_tile      = std::max<int64_t>(8, (max_col_elems / k_total) & ~7LL);
++        const int                  n_tiles       = int((positions + max_tile - 1) / max_tile);
++        int                        tile_pos      = int(std::min<int64_t>(positions, ((positions + n_tiles - 1) / n_tiles + 7) & ~7LL));
++        const int                  max_ld_col    = (tile_pos + 7) & ~7;
++        ggml_cuda_pool_alloc<half> col_buf(ctx.pool(), int64_t(max_ld_col) * k_total);
++        const bool                 need_y_pad    = (positions & 7) != 0;
++        ggml_cuda_pool_alloc<float> y_pad_buf(ctx.pool());
++        if (need_y_pad) {
++            y_pad_buf.alloc(int64_t(max_ld_col) * OC);
++        }
++        const uint3                ow_fd    = init_fastdiv_values(uint64_t(OW));
++        const float                alpha    = 1.0f;
++        const float                beta     = 0.0f;
++        cublasHandle_t             cublas_h = ctx.cublas_handle();
++        for (int n = 0; n < B; ++n) {
++            const float * x_n = X_D + int64_t(n) * IC * IW * IH;
++            float *       y_n = Y_D + int64_t(n) * OC * positions;
++            for (int pos0 = 0; pos0 < positions; pos0 += tile_pos) {
++                const int  cur_pos = std::min(tile_pos, positions - pos0);
++                const int  ld_col  = (cur_pos + 7) & ~7;
++                const int  n_vec8  = ld_col >> 3;
++                const dim3 grid(unsigned((n_vec8 + 255) / 256), unsigned(std::min<int64_t>(IC, 65535)));
++                conv2d_im2col_tile_f16_vec8<<<grid, 256, 0, st>>>(
++                    x_n, col_buf.get(), int(IW), int(IH), int(OW), ow_fd, int(KW), int(KH),
++                    ST_X, ST_Y, PD_X, PD_Y, DL_X, DL_Y, pos0, cur_pos, ld_col, int(IC));
++                if (need_y_pad) {
++                    CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_N, CUBLAS_OP_N, ld_col, int(OC), k_total, &alpha,
++                                              col_buf.get(), CUDA_R_16F, ld_col, K_H, CUDA_R_16F, k_total, &beta,
++                                              y_pad_buf.get(), CUDA_R_32F, ld_col, CUBLAS_COMPUTE_32F,
++                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++                    CUDA_CHECK(cudaMemcpy2DAsync(y_n + pos0, size_t(positions) * sizeof(float),
++                                                 y_pad_buf.get(), size_t(ld_col) * sizeof(float),
++                                                 size_t(cur_pos) * sizeof(float), size_t(OC),
++                                                 cudaMemcpyDeviceToDevice, st));
++                } else {
++                    CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_N, CUBLAS_OP_N, cur_pos, int(OC), k_total, &alpha,
++                                              col_buf.get(), CUDA_R_16F, ld_col, K_H, CUDA_R_16F, k_total, &beta,
++                                              y_n + pos0, CUDA_R_32F, positions, CUBLAS_COMPUTE_32F,
++                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++                }
++            }
++        }
++        return;
++    }
++
+     if (kernel_ok && (use_mma || use_blas || use_simt) && (use_blas || !small_conv) &&
+         ggml_nelements(input) <= limit && ggml_nelements(kernel) <= limit && total <= limit && padded_fits &&
+         PD_X >= 0 && PD_Y >= 0 && ST_X > 0 && ST_Y > 0 && DL_X > 0 && DL_Y > 0 &&
+diff --git a/ggml/src/ggml-cuda/cpy.cu b/ggml/src/ggml-cuda/cpy.cu
+--- a/ggml/src/ggml-cuda/cpy.cu
++++ b/ggml/src/ggml-cuda/cpy.cu
+@@ -202,6 +202,62 @@
+     ggml_cuda_kernel_launch(cpy_scalar_contiguous<src_t, dst_t>, launch_params, cx, cdst, ne);
+ }
+ 
++template <int SF>
++static __global__ void cpy_f32_interleave_dim0(
++        const char * __restrict__ cx,
++        float * __restrict__ dst,
++        const int ne01,
++        const int ne02,
++        const int ne03,
++        const int64_t nb00,
++        const int64_t nb02,
++        const int64_t nb03) {
++    const int i1 = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i1 >= ne01) return;
++    const int64_t total_rows = int64_t(ne02) * ne03;
++    for (int64_t row = blockIdx.y; row < total_rows; row += gridDim.y) {
++        const int64_t i3 = row / ne02;
++        const int64_t i2 = row - i3 * ne02;
++        const char * base = cx + i3 * nb03 + i2 * nb02 + int64_t(i1) * sizeof(float);
++        if constexpr (SF == 2) {
++            const float v0 = *(const float *) base;
++            const float v1 = *(const float *) (base + nb00);
++            reinterpret_cast<float2 *>(dst + row * (int64_t(ne01) * 2))[i1] = make_float2(v0, v1);
++        } else if constexpr (SF == 4) {
++            const float v0 = *(const float *) base;
++            const float v1 = *(const float *) (base + nb00);
++            const float v2 = *(const float *) (base + 2 * nb00);
++            const float v3 = *(const float *) (base + 3 * nb00);
++            reinterpret_cast<float4 *>(dst + row * (int64_t(ne01) * 4))[i1] = make_float4(v0, v1, v2, v3);
++        }
++    }
++}
++
++static __global__ void cpy_f32_contig_dim0_vec4(
++        const char * __restrict__ cx,
++        float * __restrict__ dst,
++        const int ne00_4,
++        const int ne01,
++        const int ne02,
++        const int ne03,
++        const int64_t nb01,
++        const int64_t nb02,
++        const int64_t nb03) {
++    const int i0 = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i0 >= ne00_4) return;
++    const int64_t ne12 = int64_t(ne01) * ne02;
++    const int64_t total_rows = ne12 * ne03;
++    for (int64_t row = blockIdx.y; row < total_rows; row += gridDim.y) {
++        const int64_t i3 = row / ne12;
++        const int64_t rem = row - i3 * ne12;
++        const int64_t i2 = rem / ne01;
++        const int64_t i1 = rem - i2 * ne01;
++        const float4 * src_row = (const float4 *) (cx + i3 * nb03 + i2 * nb02 + i1 * nb01);
++        float4 *       dst_row = (float4 *) (dst + row * (int64_t(ne00_4) * 4));
++        dst_row[i0] = src_row[i0];
++    }
++}
++
+ template<typename src_t, typename dst_t, bool transposed = false>
+ static void ggml_cpy_scalar_cuda(
+     const char * cx, char * cdst, const int64_t ne,
+@@ -513,7 +569,32 @@
+                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+         }
+     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
+-        if (can_be_transposed) {
++        if (ggml_is_contiguous(src1) && ne00 == ne10 && ne01 == ne11 && ne02 == ne12 &&
++            (ne00 == 2 || ne00 == 4) && nb01 == sizeof(float) &&
++            (uintptr_t(src1_ddc) & 15) == 0) {
++            const int     ne03 = (int) src0->ne[3];
++            const int     bx   = ne01 < 256 ? ((int(ne01) + 31) & ~31) : 256;
++            const int64_t rows = ne02 * ne03;
++            const dim3    grid((unsigned) ((ne01 + bx - 1) / bx), (unsigned) (rows < 65535 ? rows : 65535));
++            if (ne00 == 2) {
++                cpy_f32_interleave_dim0<2><<<grid, bx, 0, main_stream>>>(
++                    src0_ddc, (float *) src1_ddc, (int) ne01, (int) ne02, ne03, nb00, nb02, nb03);
++            } else {
++                cpy_f32_interleave_dim0<4><<<grid, bx, 0, main_stream>>>(
++                    src0_ddc, (float *) src1_ddc, (int) ne01, (int) ne02, ne03, nb00, nb02, nb03);
++            }
++        } else if (ggml_is_contiguous(src1) && ne00 == ne10 && ne01 == ne11 && ne02 == ne12 &&
++                   nb00 == sizeof(float) && (ne00 & 3) == 0 &&
++                   (nb01 & 15) == 0 && (nb02 & 15) == 0 && (nb03 & 15) == 0 &&
++                   (uintptr_t(src0_ddc) & 15) == 0 && (uintptr_t(src1_ddc) & 15) == 0) {
++            const int     ne00_4 = (int) (ne00 >> 2);
++            const int     ne03   = (int) src0->ne[3];
++            const int     bx     = ne00_4 < 256 ? ((ne00_4 + 31) & ~31) : 256;
++            const int64_t rows   = ne01 * ne02 * ne03;
++            const dim3    grid((unsigned) ((ne00_4 + bx - 1) / bx), (unsigned) (rows < 65535 ? rows : 65535));
++            cpy_f32_contig_dim0_vec4<<<grid, bx, 0, main_stream>>>(
++                src0_ddc, (float *) src1_ddc, ne00_4, (int) ne01, (int) ne02, ne03, nb01, nb02, nb03);
++        } else if (can_be_transposed) {
+             ggml_cpy_scalar_cuda<float, float, true>
+                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+         } else {
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -183,7 +183,7 @@
+     }
+ 
+     if constexpr (ncols2 <= 16) {
+-        if (Q->ne[1] <= 16/ncols2) {
++        if (cc != GGML_CUDA_CC_VOLTA && Q->ne[1] <= 16/ncols2) {
+             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2, type_K, type_V>(ctx, dst);
+             return;
+         }
+@@ -217,7 +217,7 @@
+     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
+     //     are put into the template specialization without GQA optimizations.
+     // a mask with a head dimension is not shared by the Q heads of a K/V head
+-    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
++    bool use_gqa_opt = (!mask || mask->ne[2] == 1) && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+     for (const ggml_tensor * t : {Q, K, V, mask}) {
+         if (t == nullptr || ggml_is_quantized(t->type)) {
+             continue;
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2164,12 +2164,15 @@
+         // closure check: the trailing add must read the same x as the leading mul
+         const ggml_tensor * x_in_add = (add->src[0] == mul1) ? add->src[1] : add->src[0];
+ 
+-        // Kernel iterates over total = T * C, so x and add must be 2D and
+-        // a / inv_b must collapse to [1, C, 1, 1]. Higher dims are not handled.
+-        const bool dim_ok   = (x->ne[2]   == 1 && x->ne[3]   == 1) &&
+-                              (add->ne[2] == 1 && add->ne[3] == 1) &&
+-                              (a->ne[2]   == 1 && a->ne[3]   == 1);
+-        const bool shape_ok = ggml_are_same_shape(a, inv_b) && a->ne[0] == 1 && a->ne[1] == x->ne[1];
++        // Support both [1, C, 1, 1] on 2D [T, C] and [ne0, 1, 1, 1] on contiguous N-D x
++        const bool is_axis1_2d = (x->ne[2] == 1 && x->ne[3] == 1) &&
++                                 (add->ne[2] == 1 && add->ne[3] == 1) &&
++                                 (a->ne[2] == 1 && a->ne[3] == 1) &&
++                                 (a->ne[0] == 1 && a->ne[1] == x->ne[1]);
++        const bool is_axis0_nd = (a->ne[0] == x->ne[0] && a->ne[1] == 1 && a->ne[2] == 1 && a->ne[3] == 1) &&
++                                 ggml_are_same_shape(x, add);
++        const bool dim_ok      = is_axis1_2d || is_axis0_nd;
++        const bool shape_ok    = ggml_are_same_shape(a, inv_b);
+ 
+         // x is in the supported whitelist and every chain intermediate shares
+         // x's type. launch_snake reads a and inv_b as const float *, so they
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -372,6 +372,130 @@
+     };
+ }
+ 
++static __global__ void __launch_bounds__(256, 2)
++gated_delta_net_smem_f32_128(
++        const float * __restrict__ q,
++        const float * __restrict__ k,
++        const float * __restrict__ v,
++        const float * __restrict__ g,
++        const float * __restrict__ beta,
++        const float * __restrict__ curr_state,
++        float * __restrict__ dst,
++        float * __restrict__ state,
++        const int64_t H,
++        const int64_t n_tokens,
++        const int64_t sq1, const int64_t sq2, const int64_t sq3,
++        const int64_t sv1, const int64_t sv2, const int64_t sv3,
++        const int64_t sb1, const int64_t sb2, const int64_t sb3,
++        const uint3 neqk1_magic,
++        const uint3 rq3_magic,
++        const float scale) {
++    constexpr int S_v           = 128;
++    constexpr int CHUNK         = 16;
++    constexpr int COLS_PER_CTA  = 32;
++    constexpr int cols_per_warp = 4;
++    constexpr int lanes_per_col = 8;
++    constexpr int rows_per_lane = 16;
++
++    __shared__ float s_q[CHUNK][S_v];
++    __shared__ float s_k[CHUNK][S_v];
++    __shared__ float s_v[CHUNK][COLS_PER_CTA];
++    __shared__ float s_g[CHUNK];
++    __shared__ float s_b[CHUNK];
++
++    const uint32_t h_idx    = blockIdx.x;
++    const uint32_t sequence = blockIdx.y;
++    const int      col_base = int(blockIdx.z) * COLS_PER_CTA;
++
++    const int lane        = threadIdx.x;
++    const int warp_id     = threadIdx.y;
++    const int tid         = warp_id * 32 + lane;
++    const int col_in_warp = lane / lanes_per_col;
++    const int lane_in_col = lane - col_in_warp * lanes_per_col;
++    const int local_col   = warp_id * cols_per_warp + col_in_warp;
++    const int col         = col_base + local_col;
++
++    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
++    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
++
++    const float * q_base = q + iq3 * sq3 + iq1 * sq1;
++    const float * k_base = k + iq3 * sq3 + iq1 * sq1;
++    const float * v_base = v + sequence * sv3 + h_idx * sv1;
++    const float * g_base = g + sequence * sb3 + h_idx * sb1;
++    const float * b_base = beta + sequence * sb3 + h_idx * sb1;
++
++    const int64_t state_off = (int64_t(sequence) * H + h_idx) * S_v * S_v;
++    curr_state += state_off + col * S_v;
++    state      += state_off + col * S_v;
++    float * attn_base = dst + (int64_t(sequence) * n_tokens * H + h_idx) * S_v;
++
++    float s_shard[rows_per_lane];
++#pragma unroll
++    for (int r = 0; r < rows_per_lane; ++r) {
++        s_shard[r] = curr_state[r * lanes_per_col + lane_in_col];
++    }
++
++    for (int t0 = 0; t0 < n_tokens; t0 += CHUNK) {
++        const int chunk_len = (t0 + CHUNK <= n_tokens) ? CHUNK : int(n_tokens - t0);
++        for (int idx = tid; idx < chunk_len * S_v; idx += 256) {
++            const int dt = idx >> 7;
++            const int d  = idx & 127;
++            s_q[dt][d] = q_base[(t0 + dt) * sq2 + d];
++            s_k[dt][d] = k_base[(t0 + dt) * sq2 + d];
++        }
++        for (int idx = tid; idx < chunk_len * COLS_PER_CTA; idx += 256) {
++            const int dt = idx >> 5;
++            const int c  = idx & 31;
++            s_v[dt][c] = v_base[(t0 + dt) * sv2 + col_base + c];
++        }
++        if (tid < chunk_len) {
++            s_g[tid] = expf(g_base[(t0 + tid) * sb2]);
++            s_b[tid] = b_base[(t0 + tid) * sb2];
++        }
++        __syncthreads();
++
++        for (int dt = 0; dt < chunk_len; ++dt) {
++            const float g_val    = s_g[dt];
++            const float beta_val = s_b[dt];
++            const float v_col    = s_v[dt][local_col];
++
++            float k_reg[rows_per_lane];
++            float q_reg[rows_per_lane];
++#pragma unroll
++            for (int r = 0; r < rows_per_lane; ++r) {
++                const int i = r * lanes_per_col + lane_in_col;
++                k_reg[r] = s_k[dt][i];
++                q_reg[r] = s_q[dt][i];
++            }
++
++            float kv_shard = 0.0f;
++#pragma unroll
++            for (int r = 0; r < rows_per_lane; ++r) {
++                kv_shard = fmaf(s_shard[r], k_reg[r], kv_shard);
++            }
++            const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
++            const float delta_col = (v_col - g_val * kv_col) * beta_val;
++
++            float attn_partial = 0.0f;
++#pragma unroll
++            for (int r = 0; r < rows_per_lane; ++r) {
++                s_shard[r]   = fmaf(k_reg[r], delta_col, g_val * s_shard[r]);
++                attn_partial = fmaf(s_shard[r], q_reg[r], attn_partial);
++            }
++            const float attn_col = warp_reduce_sum<lanes_per_col>(attn_partial);
++            if (lane_in_col == 0) {
++                attn_base[(t0 + dt) * H * S_v + col] = attn_col * scale;
++            }
++        }
++        __syncthreads();
++    }
++
++#pragma unroll
++    for (int r = 0; r < rows_per_lane; ++r) {
++        state[r * lanes_per_col + lane_in_col] = s_shard[r];
++    }
++}
++
+ static void ggml_cuda_op_gated_delta_net_impl(
+         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
+     ggml_tensor * src_q     = dst->src[0];
+@@ -507,6 +631,19 @@
+         }
+     }
+ 
++    if (!kda && !keep_rs && !src_pend && S_v == 128 && n_tokens >= 32 &&
++        ggml_cuda_info().devices[ctx.device].warp_size == 32) {
++        const uint3 neqk1_magic = init_fastdiv_values(uint32_t(neqk1));
++        const uint3 rq3_magic   = init_fastdiv_values(uint32_t(rq3));
++        const dim3  grid(unsigned(H), unsigned(n_seqs), 4);
++        const dim3  block(32, 8, 1);
++        gated_delta_net_smem_f32_128<<<grid, block, 0, stream>>>(
++            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
++            H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
++            neqk1_magic, rq3_magic, scale);
++        return;
++    }
++
+     if (kda) {
+         if (keep_rs) {
+             GDN_LAUNCH(true, true, false);
+diff --git a/ggml/src/ggml-cuda/mmf.cuh b/ggml/src/ggml-cuda/mmf.cuh
+--- a/ggml/src/ggml-cuda/mmf.cuh
++++ b/ggml/src/ggml-cuda/mmf.cuh
+@@ -569,6 +569,11 @@
+     int64_t nwarps_best     = 1;
+     int64_t niter_best      = (ncols_x + warp_size*2 - 1) / (warp_size*2);
+     int64_t max_block_size  = mmf_get_max_block_size(cc);
++    if constexpr (std::is_same_v<T, half2>) {
++        if (volta_mma_available(cc) && nrows_x >= 5120 && ncols_x >= 512) {
++            max_block_size = 128; // 4 warps = 18KB smem, fits 4+ blocks/SM so 192/256 blocks run in 1 wave
++        }
++    }
+     for (int64_t nwarps = 2; nwarps <= max_block_size/warp_size; nwarps++) {
+         const int64_t niter = (ncols_x + nwarps*warp_size*2 - 1) / (nwarps*warp_size*2);
+         if (niter < niter_best) {
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -385,7 +385,7 @@
+                 }
+             }
+ 
+-            if (j < ncols_dst) {
++            if (j < ncols_dst - 1) {
+                 __syncthreads();
+             }
+         }
+@@ -476,6 +476,208 @@
+ 
+ }
+ 
++template <int rows_per_block, bool has_gate, bool has_bias>
++static __global__ void mul_mat_vec_f16_vec8_warp(
++        const half * __restrict__ x_ptr,
++        const float * __restrict__ y_ptr,
++        const ggml_cuda_mm_fusion_args_device fusion,
++        float * __restrict__ dst_ptr,
++        const int ncols8,
++        const int nrows,
++        const int stride_row,
++        const uint3 channel_ratio,
++        const int stride_channel_x,
++        const int stride_channel_y,
++        const int stride_channel_dst,
++        const uint3 sample_ratio,
++        const int stride_sample_x,
++        const int stride_sample_y,
++        const int stride_sample_dst) {
++    const int row = blockIdx.x * rows_per_block + threadIdx.y;
++    if (row >= nrows) {
++        return;
++    }
++    const int lane        = threadIdx.x;
++    const int channel_dst = blockIdx.y;
++    const int sample_dst  = blockIdx.z;
++    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
++    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
++
++    const uint4 * __restrict__ x8 = reinterpret_cast<const uint4 *>(
++        x_ptr + int64_t(sample_x) * stride_sample_x + int64_t(channel_x) * stride_channel_x + int64_t(row) * stride_row);
++    const float4 * __restrict__ y4 = reinterpret_cast<const float4 *>(
++        y_ptr + int64_t(sample_dst) * stride_sample_y + int64_t(channel_dst) * stride_channel_y);
++    float * __restrict__ dst =
++        dst_ptr + int64_t(sample_dst) * stride_sample_dst + int64_t(channel_dst) * stride_channel_dst;
++
++    const uint4 * __restrict__ gx8 = nullptr;
++    if constexpr (has_gate) {
++        gx8 = reinterpret_cast<const uint4 *>(
++            static_cast<const half *>(fusion.gate) +
++            int64_t(sample_x) * stride_sample_x + int64_t(channel_x) * stride_channel_x + int64_t(row) * stride_row);
++    }
++
++    float sumf      = 0.0f;
++    float sumf_gate = 0.0f;
++
++    for (int col8 = lane; col8 < ncols8; col8 += 32) {
++        const uint4  vx  = x8[col8];
++        const float4 vy0 = y4[2 * col8];
++        const float4 vy1 = y4[2 * col8 + 1];
++
++        const half2 h0 = *reinterpret_cast<const half2 *>(&vx.x);
++        const half2 h1 = *reinterpret_cast<const half2 *>(&vx.y);
++        const half2 h2 = *reinterpret_cast<const half2 *>(&vx.z);
++        const half2 h3 = *reinterpret_cast<const half2 *>(&vx.w);
++        const float2 f0 = __half22float2(h0);
++        const float2 f1 = __half22float2(h1);
++        const float2 f2 = __half22float2(h2);
++        const float2 f3 = __half22float2(h3);
++
++        sumf = fmaf(f0.x, vy0.x, sumf);
++        sumf = fmaf(f0.y, vy0.y, sumf);
++        sumf = fmaf(f1.x, vy0.z, sumf);
++        sumf = fmaf(f1.y, vy0.w, sumf);
++        sumf = fmaf(f2.x, vy1.x, sumf);
++        sumf = fmaf(f2.y, vy1.y, sumf);
++        sumf = fmaf(f3.x, vy1.z, sumf);
++        sumf = fmaf(f3.y, vy1.w, sumf);
++
++        if constexpr (has_gate) {
++            const uint4  vg  = gx8[col8];
++            const float2 g0  = __half22float2(*reinterpret_cast<const half2 *>(&vg.x));
++            const float2 g1  = __half22float2(*reinterpret_cast<const half2 *>(&vg.y));
++            const float2 g2  = __half22float2(*reinterpret_cast<const half2 *>(&vg.z));
++            const float2 g3  = __half22float2(*reinterpret_cast<const half2 *>(&vg.w));
++            sumf_gate = fmaf(g0.x, vy0.x, sumf_gate);
++            sumf_gate = fmaf(g0.y, vy0.y, sumf_gate);
++            sumf_gate = fmaf(g1.x, vy0.z, sumf_gate);
++            sumf_gate = fmaf(g1.y, vy0.w, sumf_gate);
++            sumf_gate = fmaf(g2.x, vy1.x, sumf_gate);
++            sumf_gate = fmaf(g2.y, vy1.y, sumf_gate);
++            sumf_gate = fmaf(g3.x, vy1.z, sumf_gate);
++            sumf_gate = fmaf(g3.y, vy1.w, sumf_gate);
++        }
++    }
++
++    sumf = warp_reduce_sum<32>(sumf);
++    if constexpr (has_gate) {
++        sumf_gate = warp_reduce_sum<32>(sumf_gate);
++    }
++
++    if (lane == 0) {
++        float value = sumf;
++        if constexpr (has_bias) {
++            if (fusion.x_bias != nullptr) {
++                const float * xb = static_cast<const float *>(fusion.x_bias) +
++                    int64_t(sample_dst) * stride_sample_dst + int64_t(channel_dst) * stride_channel_dst;
++                value += xb[row];
++            }
++        }
++        if constexpr (has_gate) {
++            float gate_value = sumf_gate;
++            if constexpr (has_bias) {
++                if (fusion.gate_bias != nullptr) {
++                    const float * gb = static_cast<const float *>(fusion.gate_bias) +
++                        int64_t(sample_dst) * stride_sample_dst + int64_t(channel_dst) * stride_channel_dst;
++                    gate_value += gb[row];
++                }
++            }
++            switch (fusion.glu_op) {
++                case GGML_GLU_OP_SWIGLU:
++                    value *= ggml_cuda_op_silu_single(gate_value);
++                    break;
++                case GGML_GLU_OP_GEGLU:
++                    value *= ggml_cuda_op_gelu_single(gate_value);
++                    break;
++                case GGML_GLU_OP_SWIGLU_OAI:
++                    value = ggml_cuda_op_swiglu_oai_single(gate_value, value);
++                    break;
++                case GGML_GLU_OP_SWIGLU_CLAMP:
++                    value = ggml_cuda_op_swiglu_clamp_single(gate_value, value, fusion.glu_limit);
++                    break;
++                default:
++                    break;
++            }
++        }
++        dst[row] = value;
++    }
++}
++
++template <int rows_per_block, int ncols_dst>
++static __global__ void mul_mat_vec_f16_vec8_warp_multi(
++        const half * __restrict__ x_ptr,
++        const float * __restrict__ y_ptr,
++        float * __restrict__ dst_ptr,
++        const int ncols8,
++        const int nrows,
++        const int stride_row,
++        const int stride_col_y4,
++        const int stride_col_dst,
++        const uint3 channel_ratio,
++        const int stride_channel_x,
++        const int stride_channel_y,
++        const int stride_channel_dst,
++        const uint3 sample_ratio,
++        const int stride_sample_x,
++        const int stride_sample_y,
++        const int stride_sample_dst) {
++    const int row = blockIdx.x * rows_per_block + threadIdx.y;
++    if (row >= nrows) {
++        return;
++    }
++    const int lane        = threadIdx.x;
++    const int channel_dst = blockIdx.y;
++    const int sample_dst  = blockIdx.z;
++    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
++    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
++
++    const uint4 * __restrict__ x8 = reinterpret_cast<const uint4 *>(
++        x_ptr + int64_t(sample_x) * stride_sample_x + int64_t(channel_x) * stride_channel_x + int64_t(row) * stride_row);
++    const float4 * __restrict__ y4 = reinterpret_cast<const float4 *>(
++        y_ptr + int64_t(sample_dst) * stride_sample_y + int64_t(channel_dst) * stride_channel_y);
++    float * __restrict__ dst =
++        dst_ptr + int64_t(sample_dst) * stride_sample_dst + int64_t(channel_dst) * stride_channel_dst;
++
++    float sumf[ncols_dst];
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++        sumf[j] = 0.0f;
++    }
++
++    for (int col8 = lane; col8 < ncols8; col8 += 32) {
++        const uint4  vx = x8[col8];
++        const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&vx.x));
++        const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&vx.y));
++        const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&vx.z));
++        const float2 f3 = __half22float2(*reinterpret_cast<const half2 *>(&vx.w));
++
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            const float4 vy0 = y4[int64_t(j) * stride_col_y4 + 2 * col8];
++            const float4 vy1 = y4[int64_t(j) * stride_col_y4 + 2 * col8 + 1];
++            float s = sumf[j];
++            s = fmaf(f0.x, vy0.x, s);
++            s = fmaf(f0.y, vy0.y, s);
++            s = fmaf(f1.x, vy0.z, s);
++            s = fmaf(f1.y, vy0.w, s);
++            s = fmaf(f2.x, vy1.x, s);
++            s = fmaf(f2.y, vy1.y, s);
++            s = fmaf(f3.x, vy1.z, s);
++            s = fmaf(f3.y, vy1.w, s);
++            sumf[j] = s;
++        }
++    }
++
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++        sumf[j] = warp_reduce_sum<32>(sumf[j]);
++        if (lane == 0) {
++            dst[int64_t(j) * stride_col_dst + row] = sumf[j];
++        }
++    }
++}
++
+ template <typename T, typename type_acc, int ncols_dst, bool is_multi_token_id = false, typename T_y = float>
+ void launch_mul_mat_vec_f_cuda(
+         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+@@ -497,6 +699,70 @@
+     const int device = ggml_cuda_get_device();
+     const int warp_size = ggml_cuda_info().devices[device].warp_size;
+ 
++    if constexpr (std::is_same_v<T, half> && (std::is_same_v<type_acc, float> || std::is_same_v<type_acc, half>) &&
++                  std::is_same_v<T_y, float> && ncols_dst == 1 && !is_multi_token_id) {
++        if (ids == nullptr && warp_size == 32 &&
++            (ncols & 7) == 0 && (stride_row & 7) == 0 &&
++            (stride_channel_x & 7) == 0 && (stride_sample_x & 7) == 0 &&
++            (stride_channel_y & 3) == 0 && (stride_sample_y & 3) == 0 &&
++            (uintptr_t(x) & 15) == 0 && (uintptr_t(y) & 15) == 0 &&
++            (fusion.gate == nullptr || (uintptr_t(fusion.gate) & 15) == 0) &&
++            fusion.x_scale == nullptr && fusion.gate_scale == nullptr &&
++            nrows >= 32) {
++            constexpr int rows_per_block = 4;
++            const dim3 grid((unsigned) ((nrows + rows_per_block - 1) / rows_per_block),
++                            (unsigned) nchannels_dst, (unsigned) nsamples_or_ntokens);
++            const dim3 block(32, rows_per_block, 1);
++            const bool has_gate = fusion.gate != nullptr;
++            const bool has_bias = fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
++            const int  ncols8   = (int) (ncols >> 3);
++            if (has_gate && has_bias) {
++                mul_mat_vec_f16_vec8_warp<rows_per_block, true, true><<<grid, block, 0, stream>>>(
++                    x, y, fusion, dst, ncols8, (int) nrows, (int) stride_row,
++                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
++                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
++            } else if (has_gate) {
++                mul_mat_vec_f16_vec8_warp<rows_per_block, true, false><<<grid, block, 0, stream>>>(
++                    x, y, fusion, dst, ncols8, (int) nrows, (int) stride_row,
++                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
++                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
++            } else if (has_bias) {
++                mul_mat_vec_f16_vec8_warp<rows_per_block, false, true><<<grid, block, 0, stream>>>(
++                    x, y, fusion, dst, ncols8, (int) nrows, (int) stride_row,
++                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
++                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
++            } else {
++                mul_mat_vec_f16_vec8_warp<rows_per_block, false, false><<<grid, block, 0, stream>>>(
++                    x, y, fusion, dst, ncols8, (int) nrows, (int) stride_row,
++                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
++                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
++            }
++            return;
++        }
++    }
++    if constexpr (std::is_same_v<T, half> && (std::is_same_v<type_acc, float> || std::is_same_v<type_acc, half>) &&
++                  std::is_same_v<T_y, float> && ncols_dst >= 2 && ncols_dst <= 9 && !is_multi_token_id) {
++        if (ids == nullptr && warp_size == 32 &&
++            fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
++            fusion.x_scale == nullptr && fusion.gate_scale == nullptr &&
++            (ncols & 7) == 0 && (stride_row & 7) == 0 && (stride_col_y & 3) == 0 &&
++            (stride_channel_x & 7) == 0 && (stride_sample_x & 7) == 0 &&
++            (stride_channel_y & 3) == 0 && (stride_sample_y & 3) == 0 &&
++            (uintptr_t(x) & 15) == 0 && (uintptr_t(y) & 15) == 0 &&
++            nrows >= 32) {
++            constexpr int rows_per_block = 4;
++            const dim3 grid((unsigned) ((nrows + rows_per_block - 1) / rows_per_block),
++                            (unsigned) nchannels_dst, (unsigned) nsamples_or_ntokens);
++            const dim3 block(32, rows_per_block, 1);
++            mul_mat_vec_f16_vec8_warp_multi<rows_per_block, ncols_dst><<<grid, block, 0, stream>>>(
++                x, y, dst, (int) (ncols >> 3), (int) nrows, (int) stride_row,
++                (int) (stride_col_y >> 2), (int) stride_col_dst,
++                channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
++                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
++            return;
++        }
++    }
++
+     int64_t block_size_best = warp_size;
+     int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
+     int64_t max_block_size  = 256;
+@@ -659,6 +925,13 @@
+                 (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
+                  stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
++                 nsamples_dst, ids_stride, stream);
++            break;
++        case 9:
++            launch_mul_mat_vec_f_cuda<T, type_acc, 9>
++                (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
++                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
++                 stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
+                  nsamples_dst, ids_stride, stream);
+             break;
+         default:
+diff --git a/ggml/src/ggml-cuda/snake.cu b/ggml/src/ggml-cuda/snake.cu
+--- a/ggml/src/ggml-cuda/snake.cu
++++ b/ggml/src/ggml-cuda/snake.cu
+@@ -23,6 +23,52 @@
+     dst[idx] = ggml_cuda_cast<T>(xi + s * s * inv_b[c]);
+ }
+ 
++template <typename T>
++static __global__ void snake_kernel_axis0(
++        const T     * __restrict__ x,
++        const float * __restrict__ a,
++        const float * __restrict__ inv_b,
++        T           * __restrict__ dst,
++        const int    ne0,
++        const int64_t nrows) {
++    const int i0 = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i0 >= ne0) return;
++    const float ai  = a[i0];
++    const float ibi = inv_b[i0];
++    for (int64_t row = blockIdx.y; row < nrows; row += gridDim.y) {
++        const int64_t idx = row * ne0 + i0;
++        const float   xi  = ggml_cuda_cast<float>(x[idx]);
++        const float   s   = sinf(ai * xi);
++        dst[idx]          = ggml_cuda_cast<T>(xi + s * s * ibi);
++    }
++}
++
++static __global__ void snake_kernel_axis0_f32_vec4(
++        const float4 * __restrict__ x,
++        const float4 * __restrict__ a,
++        const float4 * __restrict__ inv_b,
++        float4       * __restrict__ dst,
++        const int     ne0_4,
++        const int64_t nrows) {
++    const int i0 = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i0 >= ne0_4) return;
++    const float4 ai  = a[i0];
++    const float4 ibi = inv_b[i0];
++    for (int64_t row = blockIdx.y; row < nrows; row += gridDim.y) {
++        const int64_t idx = row * ne0_4 + i0;
++        const float4  xi  = x[idx];
++        const float   s0  = sinf(ai.x * xi.x);
++        const float   s1  = sinf(ai.y * xi.y);
++        const float   s2  = sinf(ai.z * xi.z);
++        const float   s3  = sinf(ai.w * xi.w);
++        dst[idx] = make_float4(
++            xi.x + s0 * s0 * ibi.x,
++            xi.y + s1 * s1 * ibi.y,
++            xi.z + s2 * s2 * ibi.z,
++            xi.w + s3 * s3 * ibi.w);
++    }
++}
++
+ // Internal launcher with explicit x/a/inv_b/dst tensors.
+ // Shared by the public op (reads dst->src) and the fusion path (explicit args).
+ static void launch_snake(ggml_backend_cuda_context & ctx,
+@@ -32,6 +78,44 @@
+                          ggml_tensor *       dst) {
+     const float * a_d     = (const float *)a->data;
+     const float * inv_b_d = (const float *)inv_b->data;
++    cudaStream_t  stream  = ctx.stream();
++
++    // Axis-0 broadcast: a/inv_b have shape [ne0, 1, 1, 1] over contiguous N-D x
++    if (a->ne[0] == x->ne[0] && a->ne[1] == 1 && a->ne[2] == 1 && a->ne[3] == 1) {
++        const int     ne0   = (int) x->ne[0];
++        const int64_t nrows = x->ne[1] * x->ne[2] * x->ne[3];
++        const unsigned gy   = (unsigned) (nrows < 65535 ? nrows : 65535);
++        if (x->type == GGML_TYPE_F32 && (ne0 & 3) == 0 &&
++            (uintptr_t(x->data) & 15) == 0 && (uintptr_t(dst->data) & 15) == 0 &&
++            (uintptr_t(a_d) & 15) == 0 && (uintptr_t(inv_b_d) & 15) == 0) {
++            const int ne0_4 = ne0 >> 2;
++            const int bx    = ne0_4 < 256 ? ((ne0_4 + 31) & ~31) : 256;
++            const dim3 grid((unsigned) ((ne0_4 + bx - 1) / bx), gy);
++            snake_kernel_axis0_f32_vec4<<<grid, bx, 0, stream>>>(
++                (const float4 *) x->data, (const float4 *) a_d, (const float4 *) inv_b_d,
++                (float4 *) dst->data, ne0_4, nrows);
++            return;
++        }
++        const int  bx = ne0 < 256 ? ((ne0 + 31) & ~31) : 256;
++        const dim3 grid((unsigned) ((ne0 + bx - 1) / bx), gy);
++        switch (x->type) {
++            case GGML_TYPE_F32:
++                snake_kernel_axis0<<<grid, bx, 0, stream>>>(
++                    (const float *) x->data, a_d, inv_b_d, (float *) dst->data, ne0, nrows);
++                break;
++            case GGML_TYPE_F16:
++                snake_kernel_axis0<<<grid, bx, 0, stream>>>(
++                    (const half *) x->data, a_d, inv_b_d, (half *) dst->data, ne0, nrows);
++                break;
++            case GGML_TYPE_BF16:
++                snake_kernel_axis0<<<grid, bx, 0, stream>>>(
++                    (const nv_bfloat16 *) x->data, a_d, inv_b_d, (nv_bfloat16 *) dst->data, ne0, nrows);
++                break;
++            default:
++                GGML_ABORT("snake: unsupported type");
++        }
++        return;
++    }
+ 
+     const int   T = (int)x->ne[0];
+     const int   C = (int)x->ne[1];
+@@ -41,8 +125,6 @@
+     const int block_size = 256;
+     const int grid_size  = (total + block_size - 1) / block_size;
+ 
+-    cudaStream_t stream = ctx.stream();
+-
+     switch (x->type) {
+         case GGML_TYPE_F32: {
+             snake_kernel<<<grid_size, block_size, 0, stream>>>(
+diff --git a/ggml/src/ggml-cuda/upscale.cu b/ggml/src/ggml-cuda/upscale.cu
+--- a/ggml/src/ggml-cuda/upscale.cu
++++ b/ggml/src/ggml-cuda/upscale.cu
+@@ -215,12 +215,37 @@
+     dst[index] = result;
+ }
+ 
++template <int SF0, int SF1>
++static __global__ void upscale_f32_nearest_fast(
++        const float * __restrict__ x,
++        float * __restrict__ dst,
++        const int ne00,
++        const int ne01,
++        const int ne11,
++        const int64_t n23) {
++    const int i00 = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i00 >= ne00) return;
++    const int ne10 = ne00 * SF0;
++    const int64_t total_rows = int64_t(ne11) * n23;
++    for (int64_t row = blockIdx.y; row < total_rows; row += gridDim.y) {
++        const int64_t i23 = row / ne11;
++        const int     i11 = int(row - i23 * ne11);
++        const int     i01 = (SF1 == 1) ? i11 : (i11 / SF1);
++        const float   val = x[(i23 * ne01 + i01) * ne00 + i00];
++        if constexpr (SF0 == 2) {
++            reinterpret_cast<float2 *>(dst + row * ne10)[i00] = make_float2(val, val);
++        } else if constexpr (SF0 == 4) {
++            reinterpret_cast<float4 *>(dst + row * ne10)[i00] = make_float4(val, val, val, val);
++        }
++    }
++}
++
+ static void upscale_f32_cuda(const float * x, float * dst,
+         const int nb00, const int nb01, const int nb02, const int nb03,
+         const int ne10, const int ne11, const int ne12, const int ne13,
+         const float sf0, const float sf1, const float sf2, const float sf3,
+         cudaStream_t stream) {
+-    const int64_t dst_size   = ne10 * ne11 * ne12 * ne13;
++    const int64_t dst_size   = int64_t(ne10) * ne11 * ne12 * ne13;
+     const int64_t num_blocks = (dst_size + CUDA_UPSCALE_BLOCK_SIZE - 1) / CUDA_UPSCALE_BLOCK_SIZE;
+ 
+     upscale_f32<<<num_blocks, CUDA_UPSCALE_BLOCK_SIZE,0,stream>>>(x, dst, nb00, nb01, nb02, nb03, ne10, ne11, ne12, ne13, sf0, sf1, sf2, sf3);
+@@ -279,7 +304,32 @@
+     }
+ 
+     if (mode == GGML_SCALE_MODE_NEAREST) {
+-        upscale_f32_cuda(src0_d, dst_d, src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3], sf0, sf1, sf2, sf3, stream);
++        if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
++            dst->ne[2] == src0->ne[2] && dst->ne[3] == src0->ne[3] &&
++            (dst->ne[0] == src0->ne[0] * 2 || dst->ne[0] == src0->ne[0] * 4) &&
++            (dst->ne[1] == src0->ne[1] || dst->ne[1] == src0->ne[1] * 2) &&
++            (uintptr_t(dst_d) & 15) == 0) {
++            const int     ne00 = (int) src0->ne[0];
++            const int     ne01 = (int) src0->ne[1];
++            const int     ne11 = (int) dst->ne[1];
++            const int64_t n23  = dst->ne[2] * dst->ne[3];
++            const int     bx   = ne00 < 256 ? ((ne00 + 31) & ~31) : 256;
++            const int64_t rows = int64_t(ne11) * n23;
++            const dim3    grid((unsigned) ((ne00 + bx - 1) / bx), (unsigned) (rows < 65535 ? rows : 65535));
++            const bool    s0_4 = (dst->ne[0] == src0->ne[0] * 4);
++            const bool    s1_2 = (dst->ne[1] == src0->ne[1] * 2);
++            if (s0_4 && s1_2) {
++                upscale_f32_nearest_fast<4, 2><<<grid, bx, 0, stream>>>(src0_d, dst_d, ne00, ne01, ne11, n23);
++            } else if (s0_4) {
++                upscale_f32_nearest_fast<4, 1><<<grid, bx, 0, stream>>>(src0_d, dst_d, ne00, ne01, ne11, n23);
++            } else if (s1_2) {
++                upscale_f32_nearest_fast<2, 2><<<grid, bx, 0, stream>>>(src0_d, dst_d, ne00, ne01, ne11, n23);
++            } else {
++                upscale_f32_nearest_fast<2, 1><<<grid, bx, 0, stream>>>(src0_d, dst_d, ne00, ne01, ne11, n23);
++            }
++        } else {
++            upscale_f32_cuda(src0_d, dst_d, src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3], sf0, sf1, sf2, sf3, stream);
++        }
+     } else if (mode == GGML_SCALE_MODE_BILINEAR) {
+         const bool antialias = (mode_flags & GGML_SCALE_FLAG_ANTIALIAS);
+         upscale_f32_bilinear_cuda(src0_d, dst_d, src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
 diff --git a/include/llama.h b/include/llama.h
-index 9cc17a8..e1ac775 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -1198,6 +1198,10 @@ extern "C" {
+@@ -1198,6 +1198,11 @@
      // Get the nextn embeddings for the ith token, mirroring llama_get_embeddings_ith()
      LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
  
 +    // Score only the tokens [first, first + count) in the output head; the other logits are -inf.
 +    // count 0 restores the whole vocabulary. The head's rows outside the range are not read.
 +    LLAMA_API void llama_set_output_range(struct llama_context * ctx, int32_t first, int32_t count);
++    LLAMA_API void llama_get_output_range(const struct llama_context * ctx, int32_t * first, int32_t * count);
 +
      // Set whether the context outputs the input embeddings of a specific layer
      LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
  
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index 327e625..ee11a74 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -663,6 +663,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+@@ -663,6 +663,7 @@
      { LLM_TENSOR_TOKEN_TYPES,                            "token_types" },
      { LLM_TENSOR_CLS,                                    "cls" },
      { LLM_TENSOR_CLS_OUT,                                "cls.output" },
@@ -25,19 +1440,18 @@ index 327e625..ee11a74 100644
      { LLM_TENSOR_CLS_NORM,                               "cls.norm" },
      { LLM_TENSOR_DECISION_HIDDEN_NORM,                   "decision.hidden_norm" },
      { LLM_TENSOR_DECISION_PROJ_MEMORY,                   "decision.proj_memory" },
-@@ -987,6 +988,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+@@ -987,6 +988,7 @@
      {LLM_TENSOR_OUTPUT,                     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
      {LLM_TENSOR_CLS,                        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
      {LLM_TENSOR_CLS_OUT,                    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
-+    {LLM_TENSOR_LOOP,                       {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP,                       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
      {LLM_TENSOR_CLS_NORM,                   {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
      {LLM_TENSOR_DECISION_HIDDEN_NORM,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
      {LLM_TENSOR_DECISION_PROJ_MEMORY,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index 54acd53..a66d0cc 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
-@@ -845,6 +845,7 @@ enum llm_tensor {
+@@ -845,6 +845,7 @@
      LLM_TENSOR_ENC_OUTPUT_NORM,
      LLM_TENSOR_CLS,
      LLM_TENSOR_CLS_OUT,
@@ -46,10 +1460,9 @@ index 54acd53..a66d0cc 100644
      LLM_TENSOR_DECISION_HIDDEN_NORM,
      LLM_TENSOR_DECISION_PROJ_MEMORY,
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index aa0b930..5568d52 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1442,6 +1442,14 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+@@ -1442,6 +1442,17 @@
      }
  }
  
@@ -58,13 +1471,48 @@ index aa0b930..5568d52 100644
 +        cparams.out_first  = first;
 +        cparams.out_count  = count;
 +        sched_need_reserve = true;
++        if (logits.data && logits.size > 0) {
++            std::fill(logits.data, logits.data + logits.size, -INFINITY);
++        }
 +    }
 +}
 +
  void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
      LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
  
-@@ -4741,6 +4749,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
+@@ -1995,7 +2006,14 @@
+         GGML_ASSERT(backend_res != nullptr);
+         GGML_ASSERT(logits.data != nullptr);
+ 
+-        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
++        if (cparams.out_count > 0 && cparams.out_count < n_vocab && t_logits->ne[0] == n_vocab) {
++            for (int64_t i = 0; i < n_outputs; ++i) {
++                const size_t off = (size_t) (i * n_vocab + cparams.out_first) * sizeof(float);
++                ggml_backend_tensor_get_async(backend_res, t_logits, logits.data + i * n_vocab + cparams.out_first, off, (size_t) cparams.out_count * sizeof(float));
++            }
++        } else {
++            ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
++        }
+     }
+ 
+     // extract embeddings
+@@ -2428,7 +2446,14 @@
+             if (n_outputs) {
+                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
++                if (cparams.out_count > 0 && cparams.out_count < n_vocab && t_logits->ne[0] == n_vocab) {
++                    for (int64_t i = 0; i < n_outputs; ++i) {
++                        const size_t off = (size_t) (i * n_vocab + cparams.out_first) * sizeof(float);
++                        ggml_backend_tensor_get_async(backend_res, t_logits, logits_out + i * n_vocab + cparams.out_first, off, (size_t) cparams.out_count * sizeof(float));
++                    }
++                } else {
++                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
++                }
+             }
+         }
+ 
+@@ -4741,6 +4766,15 @@
      return ctx->supports_embd_row();
  }
  
@@ -72,14 +1520,18 @@ index aa0b930..5568d52 100644
 +    ctx->set_output_range(first, count);
 +}
 +
++void llama_get_output_range(const llama_context * ctx, int32_t * first, int32_t * count) {
++    if (first) *first = ctx->get_cparams().out_first;
++    if (count) *count = ctx->get_cparams().out_count;
++}
++
  void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
      ctx->set_embeddings_layer_inp(lid, value);
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 3e3921c..53c4beb 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -123,6 +123,7 @@ struct llama_context {
+@@ -123,6 +123,7 @@
      void set_embeddings (bool value);
      void set_embeddings_nextn(bool value, bool masked);
      void set_embeddings_layer_inp(uint32_t lid, bool enable);
@@ -88,10 +1540,9 @@ index 3e3921c..53c4beb 100644
  
      // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index c71582a..231dc72 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -37,6 +37,9 @@ struct llama_cparams {
+@@ -37,6 +37,9 @@
      bool embeddings_nextn;        // also extract the hidden state before the final output norm
      bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
      bool causal_attn;
@@ -102,10 +1553,9 @@ index c71582a..231dc72 100644
      bool flash_attn;
      bool auto_fa;
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 508d055..e689fa6 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -970,6 +970,8 @@ struct llm_graph_params {
+@@ -970,6 +970,8 @@
              cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
              cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
              cparams.causal_attn             == other.cparams.causal_attn             &&
@@ -114,7 +1564,7 @@ index 508d055..e689fa6 100644
              layer_inp_dev == other.layer_inp_dev &&
              layer_inp_src == other.layer_inp_src &&
              h_nextn_dev   == other.h_nextn_dev   &&
-@@ -982,6 +984,18 @@ struct llm_graph_params {
+@@ -982,6 +984,18 @@
      }
  };
  
@@ -133,6 +1583,19 @@ index 508d055..e689fa6 100644
  struct llm_graph_fused_node {
      llm_fused_op op;
      ggml_tensor * tensor;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -410,6 +410,9 @@
+         return get_arr(llm_kv(kid), result, required);
+     }
+ 
++    // Flash selects its GGUF draft-tap key at runtime, outside the llm_kv enum.
++    template bool llama_model_loader::get_arr<int32_t>(const std::string & key, std::vector<int32_t> & result, bool required);
++
+     template bool llama_model_loader::get_arr<std::vector<std::string>>(enum llm_kv kid, std::vector<std::string> & result, bool required);
+     template bool llama_model_loader::get_arr<std::array<int32_t, 512>>(enum llm_kv kid, std::array<int32_t, 512> & result, bool required);
+     template bool llama_model_loader::get_arr<std::array<float, 3>>(enum llm_kv kid, std::array<float, 3> & result, bool required);
 diff --git a/src/llama-model.h b/src/llama-model.h
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
@@ -161,21 +1624,21 @@ diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
 @@ -1,3 +1,4 @@
 +#include <cstdlib>
  #include "models.h"
-
+ 
  #include "llama-impl.h"
 @@ -57,6 +58,10 @@
          throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
      }
-
+ 
 +    // Shared Flash drafters store a tap list for each supported target depth.
 +    const char * selected = std::getenv("ACEMUSIC_LOOP_DEPTH");
 +    const std::string taps_key = std::string("ace.flash.draft_taps.") + (selected ? selected : "2");
 +    ml.get_arr(taps_key, target_layer_ids, false);
      hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
-
+ 
      std::string layers;
 @@ -560,6 +565,18 @@
-
+ 
  ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
      const auto [output, output_s] = get_lm_head(*this, model);
 +    if (cparams.out_count > 0 && !model.d2t) {
@@ -191,13 +1654,12 @@ diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
 +        return cur;
 +    }
      cur = build_lora_mm(output, cur, output_s);
-
+ 
      // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
 diff --git a/src/models/dspark.cpp b/src/models/dspark.cpp
-index 81ededc..158889c 100644
 --- a/src/models/dspark.cpp
 +++ b/src/models/dspark.cpp
-@@ -238,6 +238,17 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+@@ -238,6 +238,17 @@
      ggml_tensor * w2 = model.dspark_markov_w2;
      GGML_ASSERT(w1 && w2 && "DSpark markov weights not loaded");
  
@@ -215,7 +1677,7 @@ index 81ededc..158889c 100644
      // confidence head is optional
      const bool has_conf = model.dspark_conf_proj != nullptr;
  
-@@ -351,7 +362,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+@@ -351,7 +362,7 @@
      // TODO: without rnn_state the in-graph chain is greedy (argmax); sampling params affect only the final
      //       token pick, not the Markov conditioning path
      for (int64_t i = i_draft_beg; i < block_drafts; ++i) {
@@ -224,7 +1686,7 @@ index 81ededc..158889c 100644
          ggml_tensor * markov  = w1_prev;
  
          if (is_rnn) {
-@@ -379,7 +390,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+@@ -379,7 +390,7 @@
              markov = ggml_tanh(ctx0, chunk(2));
          }
  
@@ -233,7 +1695,7 @@ index 81ededc..158889c 100644
          if (model.dspark_markov_w2_b) {
              bias = ggml_add(ctx0, bias, model.dspark_markov_w2_b);
          }
-@@ -438,6 +449,9 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+@@ -438,6 +449,9 @@
      ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
      out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
      out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
@@ -251,7 +1713,7 @@ diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
 +#include <stdexcept>
  #include "models.h"
  #include "llama-memory-recurrent.h"
-
+ 
 @@ -22,6 +24,24 @@
          }
      }
@@ -277,20 +1739,20 @@ diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
      switch (hparams.n_layer()) {
          case 24: type = hparams.n_embd == 1024 ? LLM_TYPE_0_8B : LLM_TYPE_2B; break;
          case 32: type = hparams.n_embd == 2560 ? LLM_TYPE_4B : LLM_TYPE_9B; break;
-@@ -46,6 +66,13 @@
-     // optional projection of the embeddings output
+@@ -47,6 +67,13 @@
      cls_out   = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), { n_embd, hparams.n_embd_out() }, TENSOR_NOT_REQUIRED);
      cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),   { hparams.n_embd_out() },         TENSOR_NOT_REQUIRED);
-+
+ 
 +    if (loop_depth > 0) {
 +        loop_projection = create_tensor(tn(LLM_TENSOR_LOOP, "projection"),    { n_embd, n_embd }, 0);
 +        loop_scale      = create_tensor(tn(LLM_TENSOR_LOOP, "scale"),         { n_embd }, 0);
 +        loop_decay      = create_tensor(tn(LLM_TENSOR_LOOP, "decay"),         { n_embd }, 0);
 +        loop_initial    = create_tensor(tn(LLM_TENSOR_LOOP, "initial_state"), { n_embd, hparams.n_ctx_train }, 0);
 +    }
-
++
      // if output is NULL, init from the input tok embed
      if (output == NULL) {
+         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
 @@ -127,6 +154,13 @@
      };
  
@@ -347,7 +1809,7 @@ diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
 +            inpL = ggml_add(ctx0, retained, loop_write);
 +            cb(inpL, "loop_boundary", il);
 +        }
-
+ 
          ggml_tensor * inpSA = inpL;
  
 @@ -233,8 +301,14 @@
@@ -367,51 +1829,3 @@ diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
  
      cb(cur, "result_output", -1);
      res->t_logits = cur;
-diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
-index 39c1fbb..3fca539 100644
---- a/ggml/cmake/common.cmake
-+++ b/ggml/cmake/common.cmake
-@@ -100,7 +100,12 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
-     list(REMOVE_DUPLICATES FA_COMBINATIONS)
- 
-     string(REPLACE ";" "," FA_QUANTS_DEFINE "${FA_QUANTS}")
--    add_compile_definitions(GGML_CUDA_FA_QUANTS="${FA_QUANTS_DEFINE}")
-+    # A HIP build on Windows runs hipcc without a shell, so the quotes CMake adds around a
-+    # string definition are consumed before the compiler sees them and the value arrives as
-+    # bare identifiers. The list only feeds a feature string, so it is left out there.
-+    if (NOT (WIN32 AND GGML_HIP))
-+        add_compile_definitions(GGML_CUDA_FA_QUANTS="${FA_QUANTS_DEFINE}")
-+    endif()
-     foreach (TYPE_V IN LISTS FA_TYPES)
-         foreach (TYPE_K IN LISTS FA_TYPES)
-             if ("${TYPE_K}-${TYPE_V}" IN_LIST FA_COMBINATIONS)
-diff --git a/conversion/qwen.py b/conversion/qwen.py
---- a/conversion/qwen.py
-+++ b/conversion/qwen.py
-@@ -1145,6 +1145,13 @@
-     def set_gguf_parameters(self):
-         super().set_gguf_parameters()
-         self.gguf_writer.add_sample_from_anchor(self._sample_from_anchor)
-+        # HF taps name layer outputs; llama.cpp captures the following input.
-+        for depth, taps in self.hparams.get("target_layer_ids_by_depth", {}).items():
-+            expected = self.hparams.get("target_layer_ids", [])
-+            if (depth not in ("1", "2", "3") or len(taps) != len(expected) or not taps
-+                    or any(type(i) is not int or not 0 <= i < 16 + 8 * int(depth) for i in taps)):
-+                raise ValueError(f"Invalid Flash draft taps for depth {depth}")
-+            self.gguf_writer.add_array(f"ace.flash.draft_taps.{depth}", [i + 1 for i in taps])
-
-         # confidence head is optional: vanilla-markov exports ship without it
-         has_conf = any("confidence_head.proj" in name for name in self.model_tensors)
-diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
---- a/src/llama-model-loader.cpp
-+++ b/src/llama-model-loader.cpp
-@@ -409,6 +409,9 @@
-     bool llama_model_loader::get_arr(enum llm_kv kid, T & result, bool required) {
-         return get_arr(llm_kv(kid), result, required);
-     }
-+
-+    // Flash selects its GGUF draft-tap key at runtime, outside the llm_kv enum.
-+    template bool llama_model_loader::get_arr<int32_t>(const std::string & key, std::vector<int32_t> & result, bool required);
-
-     template bool llama_model_loader::get_arr<std::vector<std::string>>(enum llm_kv kid, std::vector<std::string> & result, bool required);
-     template bool llama_model_loader::get_arr<std::array<int32_t, 512>>(enum llm_kv kid, std::array<int32_t, 512> & result, bool required);

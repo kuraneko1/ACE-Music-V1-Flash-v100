@@ -100,8 +100,12 @@ def main():
     else:
         device = device_name(torch)
         started = time.perf_counter()
-        extra = {"base_model_path": str(encoder_dir)} if (encoder_dir / "model.safetensors").is_file() else {}
-        model = AutoModel.from_pretrained(str(model_dir), trust_remote_code=True, **extra).eval().to(device)
+        merged_dir = args.root / "SheetSage2-merged"
+        if (merged_dir / "model.safetensors").is_file():
+            model = AutoModel.from_pretrained(str(merged_dir), trust_remote_code=True).eval().to(device)
+        else:
+            extra = {"base_model_path": str(encoder_dir)} if (encoder_dir / "model.safetensors").is_file() else {}
+            model = AutoModel.from_pretrained(str(model_dir), trust_remote_code=True, **extra).eval().to(device)
         loaded = time.perf_counter()
         output = model.transcribe(str(args.audio), output_dir=str(args.out), melody_only=args.melody_only)
         result = {

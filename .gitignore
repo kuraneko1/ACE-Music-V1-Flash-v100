@@ -25,3 +25,6 @@ build/
 /src/desktop/src-tauri/gen/
 /src/desktop/src-tauri/target/
 .vscode/settings.json
+
+# Architecture-specific C++ build directories
+src/cpp/build-*/

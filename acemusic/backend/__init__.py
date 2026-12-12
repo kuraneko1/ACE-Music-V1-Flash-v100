@@ -303,6 +303,8 @@ def worker_commands(args):
             "--draft-music",
             str(music),
         ]
+        if args.lm_device:
+            lm_worker.extend(["--device", args.lm_device])
     elif lm == "mlx":
         # The service also uses this setting when replacing just the resident LM.
         os.environ["ACEMUSIC_WEIGHT_BITS"] = str(args.bits or 4)

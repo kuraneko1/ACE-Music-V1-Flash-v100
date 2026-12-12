@@ -16,7 +16,9 @@
 #include "istft.h"
 
 #include <chrono>
+#include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 // (time stride, frequency stride) of the pre-split block and the seven stream blocks.
@@ -279,14 +281,25 @@ static std::vector<float> audio_decoder_decode(AudioDecoder * m,
                                                int            total,
                                                int64_t        start_sample,
                                                bool           first_piece_only) {
+    using clock = std::chrono::steady_clock;
     const int64_t      spl      = m->samples_per_latent;
     const int          last     = total > m->chunk ? total - m->chunk : 0;
     const int          step     = m->chunk - m->overlap;
     int64_t            position = start_sample;
-    std::vector<float> pcm, piece;
+    std::vector<float> pcm;
     if (start_sample == total * spl) {
         return pcm;
     }
+
+    struct ChunkJob {
+        int     start;
+        int     frames;
+        int64_t src_offset_samples;
+        int64_t dst_offset_samples;
+        int64_t copy_samples;
+    };
+    std::vector<ChunkJob> jobs;
+    int64_t               out_samples = 0;
     for (int start = 0;; start += step) {
         if (start > last) {
             start = last;
@@ -294,10 +307,10 @@ static std::vector<float> audio_decoder_decode(AudioDecoder * m,
         const int end        = start + m->chunk < total ? start + m->chunk : total;
         const int stable_end = start == last ? end : end - m->overlap / 2;
         if (stable_end * spl > position) {
-            piece.resize((size_t) (end - start) * spl * 2);
-            audio_decoder_chunk(m, latent + (size_t) start * m->latent_channels, end - start, piece.data());
-            pcm.insert(pcm.end(), piece.begin() + (position - start * spl) * 2,
-                       piece.begin() + (stable_end - start) * spl * 2);
+            const int64_t src_off = position - start * spl;
+            const int64_t count   = stable_end * spl - position;
+            jobs.push_back({ start, end - start, src_off, out_samples, count });
+            out_samples += count;
             position = stable_end * spl;
             if (first_piece_only) {
                 break;
@@ -307,6 +320,56 @@ static std::vector<float> audio_decoder_decode(AudioDecoder * m,
             break;
         }
     }
+    pcm.resize((size_t) out_samples * 2);
+
+    std::vector<float> spec_l[2], spec_r[2];
+    std::thread        istft_worker;
+    double             istft_time = 0.0;
+
+    for (size_t j = 0; j < jobs.size(); ++j) {
+        const ChunkJob & job = jobs[j];
+        const int        buf = (int) (j & 1);
+        if (m->graph_frames != job.frames) {
+            audio_decoder_build(m, job.frames);
+        }
+        auto started = clock::now();
+        ggml_backend_tensor_set(m->input, latent + (size_t) job.start * m->latent_channels, 0,
+                                (size_t) job.frames * m->latent_channels * sizeof(float));
+        ggml_backend_sched_graph_compute(m->sched, m->graph);
+        const size_t n_spec = (size_t) ggml_nelements(m->left);
+        const int    n_stft = (int) m->left->ne[1];
+        if (istft_worker.joinable()) {
+            // Wait only if the previous chunk's iSTFT is still using `buf` (never happens with 2 buffers on j-1)
+        }
+        spec_l[buf].resize(n_spec);
+        spec_r[buf].resize(n_spec);
+        ggml_backend_tensor_get(m->left, spec_l[buf].data(), 0, ggml_nbytes(m->left));
+        ggml_backend_tensor_get(m->right, spec_r[buf].data(), 0, ggml_nbytes(m->right));
+        auto computed = clock::now();
+        m->seconds_graph += std::chrono::duration<double>(computed - started).count();
+
+        if (istft_worker.joinable()) {
+            istft_worker.join();
+        }
+        const int samples = job.frames * m->samples_per_latent;
+        istft_worker = std::thread([m, &pcm, &spec_l, &spec_r, &istft_time, buf, job, n_stft, samples]() {
+            auto t0 = clock::now();
+            std::vector<float> piece((size_t) samples * 2);
+            std::thread right_thread([&]() {
+                istft_run(m->istft, spec_r[buf].data(), n_stft, samples, piece.data() + 1, 2);
+            });
+            istft_run(m->istft, spec_l[buf].data(), n_stft, samples, piece.data(), 2);
+            right_thread.join();
+            std::memcpy(pcm.data() + job.dst_offset_samples * 2,
+                        piece.data() + job.src_offset_samples * 2,
+                        (size_t) job.copy_samples * 2 * sizeof(float));
+            istft_time += std::chrono::duration<double>(clock::now() - t0).count();
+        });
+    }
+    if (istft_worker.joinable()) {
+        istft_worker.join();
+    }
+    m->seconds_istft += istft_time;
     return pcm;
 }
 

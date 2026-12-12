@@ -330,17 +330,13 @@ static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
     }
     mixed = ggml_silu(ctx, mixed);
 
-    // Queries and keys are scaled to unit length per head: x * rsqrt(sum(x * x) + 1e-6). The
-    // lengths are taken over all heads at once (the value heads' are not used), which keeps
-    // the tensor in one piece.
-    const int64_t        heads = channels / D;
-    struct ggml_tensor * split = ggml_reshape_3d(ctx, mixed, D, heads, S);
-    struct ggml_tensor * length =
-        ggml_sqrt(ctx, ggml_scale_bias(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, split)), 1.0f, 1e-6f));
-    struct ggml_tensor * unit = ggml_div(ctx, split, length);
+    // Queries and keys are scaled to unit length per head: x * rsqrt(sum(x * x) + 1e-6).
     const size_t         nb = mixed->nb[0], row = mixed->nb[1];
-    struct ggml_tensor * q = ggml_view_4d(ctx, unit, D, H, S, 1, D * nb, row, row * S, 0);
-    struct ggml_tensor * k = ggml_view_4d(ctx, unit, D, H, S, 1, D * nb, row, row * S, key * nb);
+    struct ggml_tensor * qk_view = ggml_view_3d(ctx, mixed, D, 2 * H, S, D * nb, row, 0);
+    struct ggml_tensor * qk_unit = ggml_l2_norm(ctx, qk_view, 1e-6f);
+    const size_t         u_row   = qk_unit->nb[2];
+    struct ggml_tensor * q = ggml_view_4d(ctx, qk_unit, D, H, S, 1, D * nb, u_row, u_row * S, 0);
+    struct ggml_tensor * k = ggml_view_4d(ctx, qk_unit, D, H, S, 1, D * nb, u_row, u_row * S, key * nb);
     struct ggml_tensor * v = ggml_view_4d(ctx, mixed, D, H, S, 1, D * nb, row, row * S, 2 * key * nb);
 
     if (query) {
